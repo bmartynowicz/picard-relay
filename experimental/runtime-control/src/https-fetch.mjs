@@ -3,6 +3,7 @@ import https from 'node:https';
 import http from 'node:http';
 import {Readable} from 'node:stream';
 import {TransportObservationError} from './adapters.mjs';
+import {validCloudflareAccountId} from './admission-enrollment.mjs';
 const ENDPOINT='https://api.groq.com/openai/v1/chat/completions';
 function requestOnce(url,options,transport,fixtureCa){
  return new Promise((resolve,reject)=>{
@@ -22,6 +23,115 @@ function requestOnce(url,options,transport,fixtureCa){
 export function groqHttpsFetch(url,options){
  if(typeof url!=='string'||url!==ENDPOINT)return Promise.reject(new TransportObservationError('transport_endpoint_rejected'));
  return requestOnce(new URL(ENDPOINT),options,https);
+}
+
+const CLOUDFLARE_API='https://api.cloudflare.com/client/v4';
+const CLOUDFLARE_ANALYTICS=CLOUDFLARE_API+'/graphql';
+const DAILY_NEURONS=10000;
+const DAY_MS=86400000;
+const REFRESH_MS=60000;
+const MAX_AGE_MS=120000;
+
+export function cloudflareInferenceEndpoint(accountId){
+ if(!validCloudflareAccountId(accountId))throw Error('cloudflare_configuration_invalid');
+ return CLOUDFLARE_API+'/accounts/'+accountId+'/ai/v1/chat/completions';
+}
+export const validCloudflareToken=token=>typeof token==='string'&&/^[A-Za-z0-9_-]{20,512}$/.test(token);
+
+async function readSmallJson(response,maxBytes){
+ const chunks=[];
+ let bytes=0;
+ for await(const chunk of response.body){
+  bytes+=chunk.byteLength;
+  if(bytes>maxBytes)throw Error('cloudflare_response_oversized');
+  chunks.push(Buffer.from(chunk));
+ }
+ return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
+}
+
+export function createCloudflareWorkersAI({accountId,analyticsToken,now=Date.now,
+ fetchImpl=(url,options)=>requestOnce(new URL(url),options,https)}={}){
+ if(!validCloudflareToken(analyticsToken))throw Error('cloudflare_configuration_invalid');
+ const endpoint=cloudflareInferenceEndpoint(accountId);
+ const utcStart=at=>Math.floor(at/DAY_MS)*DAY_MS;
+ let day=-1,used=null,relayRemaining=null,observedAt=null,providerExhausted=false,pending=null;
+ let timer=null,stopped=false;
+
+ function rollDay(){
+  const start=utcStart(now());
+  if(start!==day){day=start;used=null;relayRemaining=null;observedAt=null;providerExhausted=false;}
+  return start;
+ }
+ function read(){
+  const start=rollDay();
+  const fresh=observedAt!==null&&now()>=observedAt&&now()-observedAt<=MAX_AGE_MS;
+  return {state:providerExhausted||fresh&&used>=DAILY_NEURONS?'exhausted':fresh?'estimated':'unavailable',
+   unit:'neurons',limit:DAILY_NEURONS,used:fresh?used:null,
+   remaining:providerExhausted?0:fresh?Math.max(0,DAILY_NEURONS-used):null,
+   relayRemaining:providerExhausted?0:fresh?relayRemaining:null,
+   observedAt:observedAt===null?null:new Date(observedAt).toISOString(),resetsAt:new Date(start+DAY_MS).toISOString()};
+ }
+ function refresh(){
+  const start=rollDay(), at=now();
+  if(pending||stopped)return pending??Promise.resolve();
+  // Account-wide sum across model IDs and request sources. No prompts are sent.
+  const filter=JSON.stringify(new Date(start).toISOString());
+  const end=JSON.stringify(new Date(at).toISOString());
+  const query='query { viewer { accounts(filter: { accountTag: "'+accountId+'" }) { '
+   +'aiInferenceAdaptiveGroups(limit: 1, filter: { datetime_geq: '+filter+', datetime_lt: '+end
+   +' }) { sum { totalNeurons } } } } }';
+  pending=(async()=>{
+   try{
+    const response=await fetchImpl(CLOUDFLARE_ANALYTICS,{method:'POST',redirect:'error',signal:AbortSignal.timeout(5000),
+     headers:{'Content-Type':'application/json',Authorization:'Bearer '+analyticsToken},body:JSON.stringify({query})});
+    if(response.status!==200){await response.body?.cancel();throw Error('cloudflare_analytics_unavailable');}
+    const data=await readSmallJson(response,16384);
+    const accounts=data?.data?.viewer?.accounts,rows=accounts?.[0]?.aiInferenceAdaptiveGroups;
+    if((data.errors!=null&&(!Array.isArray(data.errors)||data.errors.length))||accounts?.length!==1||!Array.isArray(rows)||rows.length>1)throw Error('cloudflare_analytics_invalid');
+    const total=rows.length===0?0:rows[0]?.sum?.totalNeurons;
+    if(!Number.isFinite(total)||total<0||total>Number.MAX_SAFE_INTEGER)throw Error('cloudflare_analytics_invalid');
+    if(stopped||rollDay()!==start)return;
+    used=Math.max(used??0,Math.ceil(total));
+    relayRemaining=Math.min(relayRemaining??DAILY_NEURONS,Math.max(0,DAILY_NEURONS-used));
+    observedAt=at;
+   }catch{
+    if(rollDay()===start)observedAt=null;
+   }
+  })().finally(()=>{pending=null;});
+  return pending;
+ }
+ // Byte length and a framing buffer give a conservative input estimate for
+ // the fixed text-only model. The full approved completion cap is reserved.
+ const allowance=(inputBytes,outputTokens)=>Math.ceil(((inputBytes+512)*31818+outputTokens*68182)/1e6);
+ function canReserve(inputBytes,outputTokens){
+  if(!Number.isSafeInteger(inputBytes)||inputBytes<0||![512,4096].includes(outputTokens))return false;
+  const quota=read();
+  return quota.state==='estimated'&&quota.relayRemaining>=allowance(inputBytes,outputTokens);
+ }
+ return Object.freeze({read,refresh,canReserve,
+  reserve(inputBytes,outputTokens){
+   if(!canReserve(inputBytes,outputTokens))return false;
+   relayRemaining-=allowance(inputBytes,outputTokens);
+   return true;
+  },
+  start(){if(!timer&&!stopped){void refresh();timer=setInterval(refresh,REFRESH_MS);timer.unref();}},
+  stop(){stopped=true;clearInterval(timer);},
+  async fetchInference(url,options){
+   if(url!==endpoint)throw new TransportObservationError('transport_endpoint_rejected');
+   const start=rollDay();
+   const response=await fetchImpl(url,options);
+   if(response.status!==429)return response;
+   let quotaExhausted=false;
+   try{
+    const body=await readSmallJson(response,16384);
+    quotaExhausted=[body?.error,...(Array.isArray(body?.errors)?body.errors:[])].some(e=>String(e?.code)==='3036');
+    if(rollDay()===start&&quotaExhausted){
+     providerExhausted=true;relayRemaining=0;
+    }
+   }catch{/* A malformed or unrelated 429 does not prove daily exhaustion. */}
+   return {status:429,ok:false,body:null,quotaExhausted};
+  },
+ });
 }
 // Explicit local-only socket fixture seam: cannot address any remote host or HTTPS endpoint.
 export function loopbackHttpFixtureFetch(url,options){

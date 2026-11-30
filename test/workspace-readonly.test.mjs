@@ -54,6 +54,22 @@ test('uncommitted drafts are readable and unknown references cannot create recor
   assert.equal(fixture.calls,0);assert.deepEqual(snapshot(fixture),before);
 });
 
+test('Cloudflare status exposes bounded quota fields without forwarding account or token data',async t=>{
+  const {transport,fixture,calls}=await setup(t);
+  const quota={state:'estimated',unit:'neurons',limit:10000,used:1234,remaining:8766,relayRemaining:8300,
+    observedAt:'2026-11-29T12:00:00.000Z',resetsAt:'2026-11-30T00:00:00.000Z'};
+  let reported={...quota,accountId:'private-account',token:'private-token'};
+  const client=createReadOnlyWorkspace({origin:fixtureOrigin,readSession:async()=>session(),transport:async options=>{
+    const response=await transport(options);
+    return {...response,data:{...response.data,provider:'Cloudflare Workers AI',model:'@cf/openai/gpt-oss-120b',providerQuota:reported}};
+  }});
+  assert.deepEqual((await client.status()).providerQuota,quota);
+  reported={...quota,remaining:9000};
+  assert.equal((await client.status()).providerQuota,undefined);
+  assert.deepEqual(calls,['/workspace/config','/workspace/config']);
+  assert.equal(fixture.calls,0);
+});
+
 test('another owner sees neither request metadata nor saved answers',async t=>{
   const {fixture}=await setup(t),draft=await seed(fixture);await fixture.dispatcher.runOnce();
   const handler=createWorkspaceHandler({enabled:true,auth:{authenticate:async()=>true},store:fixture.store,

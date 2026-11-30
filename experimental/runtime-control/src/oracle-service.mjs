@@ -117,6 +117,7 @@ import {readFileSync,existsSync,openSync,readSync,closeSync,fstatSync,constants 
 import {pathToFileURL} from 'node:url';
 import {createRelayStore,JOB_REASON_CODES} from './relay-store.mjs';
 import {createReceiver,healthDiagnostics} from './receiver.mjs';
+import {supportedAdmissionAssistant} from './admission-enrollment.mjs';
 import {createSelectedAssistantAdapter} from './selected-assistant.mjs';
 import {createDispatcher} from './dispatcher.mjs';
 import {validConfig} from './protocol.mjs';
@@ -259,7 +260,7 @@ function codexUsageTokenHash(path){
 }
 
 export const CONSOLE_MAX_BYTES=212992;
-export function createConsoleHandler({enabled=false,html='',getSnapshot,getRecentJobs,auth=null,origins=[],updates=createUpdateRequestBridge(),groqReplacement=null,recognition='',codexUsage=null,codexUsageKey=null}={}){
+export function createConsoleHandler({enabled=false,html='',getSnapshot,getRecentJobs,auth=null,origins=[],updates=createUpdateRequestBridge(),groqReplacement=null,recognition='',codexUsage=null,codexUsageKey=null,readProviderQuota=null}={}){
  if(typeof html!=='string'||Buffer.byteLength(html)>CONSOLE_MAX_BYTES)throw Error('console_document_invalid');
  const hash=s=>"'sha256-"+createHash('sha256').update(s).digest('base64')+"'";
  const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>hash(m[1]));
@@ -301,9 +302,10 @@ export function createConsoleHandler({enabled=false,html='',getSnapshot,getRecen
     const snapshot=getSnapshot();
     const display=typeof recognition==='function'?recognition():recognition;
     const keyReplacement=groqReplacement?.status();
+    const providerQuota=readProviderQuota?.();
     let usage;
     if(codexUsage){try{usage={state:'ready',...(codexUsage.overview?codexUsage.overview():{runs:codexUsage.list()})};}catch{usage={state:'unavailable',runs:[]};}}
-    return reply(200,{...snapshot,...(display?{recognition:display}:{}),...(keyReplacement?.enabled?{keyReplacement}:{}),...(usage?{codexUsage:usage}:{})});
+    return reply(200,{...snapshot,...(display?{recognition:display}:{}),...(keyReplacement?.enabled?{keyReplacement}:{}),...(usage?{codexUsage:usage}:{}),...(providerQuota?{providerQuota}:{})});
    }
    if(path==='/updates'){
     if(!await auth.authenticate(tokenFrom(req)))return reply(401,{error:'auth_failed'});
@@ -1645,7 +1647,7 @@ export function loadOracleConfig(e=process.env){
  c.recognitionLogin=e.BRIDGE_CONTRIBUTION_GITHUB_LOGIN??'';
  c.codexUsageTokenFile=e.BRIDGE_CODEX_USAGE_TOKEN_FILE??'';
  if(c.workspaceEnabled&&(!c.admissionEnabled||!c.admissionReusableBoardEnabled||!c.consoleEnabled))throw Error('workspace_configuration_unavailable');
- if(c.assistantId==='groq:openai/gpt-oss-20b'&&(!c.allowedTaskId||c.allowedTaskId.length>200))throw Error('production_configuration_unavailable');
+ if(supportedAdmissionAssistant(c.assistantId)&&(!c.allowedTaskId||c.allowedTaskId.length>200))throw Error('production_configuration_unavailable');
  if(!validConfig(c)||!c.ownerId||!c.assistantId||!c.dbPath||c.dbPath===':memory:'||!Number.isSafeInteger(c.port)||c.port<1024||c.port>65535||e.BRIDGE_LOCAL_TEST_MODE==='true')throw Error('production_configuration_unavailable');
  return c;
 }
@@ -1679,7 +1681,7 @@ export async function startOracleService(config,assistantAdapter,{intervalMs=100
  // Its console must use that same owner scope, not the legacy catalogue task.
  const consoleScope={ownerId:config.ownerId,allowedTaskId:config.admissionEnabled===true&&config.admissionReusableBoardEnabled===true?'':config.allowedTaskId??''};
  const recognition=config.consoleEnabled===true&&config.recognitionLogin?createContributionRecognition({login:config.recognitionLogin}):null;
- const consoleHandler=createConsoleHandler({enabled:config.consoleEnabled===true,html:admission?.html??CONSOLE_HTML,auth:consoleAuth,origins:config.consoleOrigins,recognition:recognition?.read??config.recognition,updates:createUpdateRequestBridge({enabled:process.env.BRIDGE_OWNER_UPDATES_ENABLED==='true'}),groqReplacement:admission?.groqReplacement,codexUsage,codexUsageKey,getSnapshot:()=>consoleSnapshot(control.health(),store.scopedStats(consoleScope),new Date(),consoleScope.allowedTaskId?'task':'owner',readResources(),admission?.groqKeyExpiresAt),getRecentJobs:query=>store.recentJobs({...query,...consoleScope})});
+ const consoleHandler=createConsoleHandler({enabled:config.consoleEnabled===true,html:admission?.html??CONSOLE_HTML,auth:consoleAuth,origins:config.consoleOrigins,recognition:recognition?.read??config.recognition,updates:createUpdateRequestBridge({enabled:process.env.BRIDGE_OWNER_UPDATES_ENABLED==='true'}),groqReplacement:admission?.groqReplacement,readProviderQuota:admission?.readProviderQuota,codexUsage,codexUsageKey,getSnapshot:()=>consoleSnapshot(control.health(),store.scopedStats(consoleScope),new Date(),consoleScope.allowedTaskId?'task':'owner',readResources(),admission?.groqKeyExpiresAt),getRecentJobs:query=>store.recentJobs({...query,...consoleScope})});
  const server=createServer(async(req,res)=>{try{
   // TLS/auth for the opt-in console terminate at the approved reverse proxy.
   if(admission&&await admission.handler(req,res))return;
@@ -1693,6 +1695,7 @@ export async function startOracleService(config,assistantAdapter,{intervalMs=100
  server.requestTimeout=10000;server.headersTimeout=5000;server.maxConnections=16;
  try{await control.start();await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.port,'127.0.0.1',resolve);});}catch(e){await control.close();admission?.close();store.close();throw e;}
  live=true;
+ admission?.start?.();
  const timer=setInterval(async()=>{if(stopping||!control.accepting||control.busy)return;if(config.stopPath&&existsSync(config.stopPath)){shutdown();return;}if(!control.tryBegin())return;try{const result=await dispatcher.runOnce();if(result.status!=='idle')console.log(JSON.stringify({state:result.status,eventId:result.requestId,attempt:result.attempt,code:result.code}));}finally{control.finish();if(finishBusy)finishBusy();}},intervalMs);
  function shutdown(){
   if(shutdownPromise)return shutdownPromise;

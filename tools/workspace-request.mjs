@@ -186,7 +186,7 @@ export async function verifyDraft(response, brief, ref) {
   const {payload, approval} = draft;
   const expectedContext = {title: brief.title, nextAction: '', latestFinding: brief.context};
   requireThat(draft.source === 'authenticated-owner-console' && payload.eventId === ref
-    && payload.assistantId === 'groq:openai/gpt-oss-20b'
+    && ['groq:openai/gpt-oss-20b', 'cloudflare:@cf/openai/gpt-oss-120b'].includes(payload.assistantId)
     && payload.taskId === (brief.taskId || 'console:' + brief.requestId)
     && payload.request?.text === brief.requestText && payload.request.answerTo === null
     && canonical(payload.context) === canonical(expectedContext)
