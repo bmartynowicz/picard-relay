@@ -55,6 +55,33 @@ function codexUsageRecord(value){
  return {...value,tools,totalTokens:value.inputTokens+value.outputTokens};
 }
 
+const replayCostKeys=['setup','work','coordination','repairs'];
+const replayHash=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+const replayFields=(value,names)=>value!==null&&typeof value==='object'&&!Array.isArray(value)
+ &&Object.keys(value).length===names.length&&names.every(name=>Object.hasOwn(value,name));
+function savedCaseReplayRecord(value){
+ if(!replayFields(value,['v','kind','id','label','recordedAt','sourceSha256','ledgerSha256','shared','native','picard'])||value.v!==1
+  ||value.kind!=='saved-case-replay'||!usageSlug(value.id)||typeof value.label!=='string'||value.label.length<1||value.label.length>120
+  ||value.label.trim()!==value.label||/[\u0000-\u001f\u007f-\u009f]/.test(value.label)
+  ||!Number.isSafeInteger(value.recordedAt)||value.recordedAt<1||value.recordedAt>8_640_000_000_000_000
+  ||![value.sourceSha256,value.ledgerSha256].every(replayHash))return null;
+ const cost=value=>replayFields(value,replayCostKeys)
+  &&replayCostKeys.every(key=>Number.isSafeInteger(value[key])&&value[key]>=0&&value[key]<=1_000_000_000_000);
+ if(!cost(value.shared)||![value.native,value.picard].every(side=>replayFields(side,['quality','evidenceSha256','costs'])
+  &&['pass','fail','unverified'].includes(side.quality)&&replayHash(side.evidenceSha256)&&cost(side.costs)))return null;
+ return value;
+}
+function projectSavedCaseReplay(record){
+ const toCredits=values=>Object.fromEntries(replayCostKeys.map(key=>[key,values[key]/10_000_000]));
+ const total=(...parts)=>parts.reduce((sum,part)=>sum+replayCostKeys.reduce((n,key)=>n+part[key],0),0)/10_000_000;
+ const {id,label,recordedAt,sourceSha256,ledgerSha256,shared,native,picard}=record;
+ const project=side=>({quality:side.quality,evidenceSha256:side.evidenceSha256,
+  allocatedCosts:toCredits(Object.fromEntries(replayCostKeys.map(key=>[key,shared[key]+side.costs[key]]))),
+  fullCredits:total(shared,side.costs)});
+ return {kind:record.kind,id,label,recordedAt,sourceSha256,ledgerSha256,
+  native:project(native),picard:project(picard),uniqueObservedCredits:total(shared,native.costs,picard.costs)};
+}
+
 function openCodexUsage(db,owner){
  db.exec(`CREATE TABLE IF NOT EXISTS relay_codex_usage(
   owner TEXT NOT NULL,id TEXT NOT NULL,recorded_at INTEGER NOT NULL,comparison_id TEXT,variant TEXT,record TEXT NOT NULL,
@@ -68,7 +95,23 @@ function openCodexUsage(db,owner){
  CREATE TABLE IF NOT EXISTS relay_codex_workflows(owner TEXT NOT NULL,comparison_id TEXT NOT NULL,variant TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(owner,comparison_id,variant));
  CREATE TABLE IF NOT EXISTS relay_codex_workflow_calls(owner TEXT NOT NULL,comparison_id TEXT NOT NULL,ref TEXT NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(owner,comparison_id,ref));
  CREATE TABLE IF NOT EXISTS relay_codex_quality(owner TEXT NOT NULL,id TEXT NOT NULL,root_id TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(owner,id));
- CREATE INDEX IF NOT EXISTS relay_codex_quality_root ON relay_codex_quality(owner,root_id);`);
+ CREATE INDEX IF NOT EXISTS relay_codex_quality_root ON relay_codex_quality(owner,root_id);
+ CREATE TABLE IF NOT EXISTS relay_codex_saved_replays(
+  owner TEXT NOT NULL,id TEXT NOT NULL,recorded_at INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(owner,id)
+ );`);
+ const replayById=db.prepare('SELECT record FROM relay_codex_saved_replays WHERE owner=? AND id=?');
+ const insertReplay=db.prepare('INSERT INTO relay_codex_saved_replays VALUES(?,?,?,?)');
+ const recentReplays=db.prepare('SELECT record FROM relay_codex_saved_replays WHERE owner=? ORDER BY recorded_at DESC,id LIMIT 20');
+ const replayCount=db.prepare('SELECT count(*) AS n FROM relay_codex_saved_replays WHERE owner=?');
+ function recordSavedReplay(value){
+  const replay=savedCaseReplayRecord(value);
+  if(!replay)return 'invalid';
+  const serialized=canonical(replay),old=replayById.get(owner,replay.id);
+  if(old)return old.record===serialized?'duplicate':'conflict';
+  if(replayCount.get(owner).n>=1000)return 'conflict';
+  insertReplay.run(owner,replay.id,replay.recordedAt,serialized);
+  return 'saved';
+ }
  const byId=db.prepare('SELECT record FROM relay_codex_usage WHERE owner=? AND id=?');
  const insert=db.prepare('INSERT OR IGNORE INTO relay_codex_usage(owner,id,recorded_at,comparison_id,variant,record) VALUES(?,?,?,?,?,?)');
  const recent=db.prepare(`SELECT record,original_id FROM relay_codex_usage AS runs
@@ -268,7 +311,10 @@ function openCodexUsage(db,owner){
    const rolling={windowSize:20,sampleCount,eligibleCount:eligible.length,baselineCredits,assistedCredits,savedCredits,
     savedPercent,increasedCount:sampleCount?selected.filter(row=>row.assisted>row.baseline).length:0,
     fromRecordedAt:sampleCount?selected.at(-1).recordedAt:null,toRecordedAt:sampleCount?selected[0].recordedAt:null,excluded};
-   db.exec('COMMIT');return {runs:projected.slice(0,12),comparisons:projected.filter(row=>row.comparison).slice(0,20).map(row=>row.comparison),rolling};
+   const savedReplays=recentReplays.all(owner).map(row=>{
+    try{return savedCaseReplayRecord(JSON.parse(row.record));}catch{return null;}
+   }).filter(Boolean).map(projectSavedCaseReplay);
+   db.exec('COMMIT');return {runs:projected.slice(0,12),comparisons:projected.filter(row=>row.comparison).slice(0,20).map(row=>row.comparison),rolling,savedReplays};
   }catch(error){db.exec('ROLLBACK');throw error;}
  }
  return {
@@ -277,6 +323,7 @@ function openCodexUsage(db,owner){
    if(value.kind==='workflow')return workflowRecord(value);
    if(value.kind==='picard-call')return transaction(()=>callRecord(value));
    if(value.kind==='quality')return transaction(()=>qualityRecord(value));
+   if(value.kind==='saved-case-replay')return transaction(()=>recordSavedReplay(value));
    const {followUpTo,...fields}=value;
    const run=codexUsageRecord(fields);
    if(!run)return 'invalid';

@@ -383,6 +383,14 @@ test('native writes require the dedicated token and only the console owner can r
  assert.equal((await push('Bearer '+token,{},coverage)).status,201);
  assert.equal((await push('Bearer '+token,{},coverage)).status,200);
  assert.equal((await push('Bearer '+token,{}, {...coverage,comparisonId:'too-large',padding:'x'.repeat(4096)})).status,413);
+ const costs={setup:10_000_000,work:20_000_000,coordination:30_000_000,repairs:0};
+ const replaySide={quality:'pass',evidenceSha256:'f'.repeat(64),costs:{setup:0,work:0,coordination:0,repairs:0}};
+ const replay={v:1,kind:'saved-case-replay',id:'http-saved-case',label:'Saved case',recordedAt:2000,
+  sourceSha256:'d'.repeat(64),ledgerSha256:'e'.repeat(64),shared:costs,native:replaySide,picard:replaySide};
+ assert.equal((await push('Bearer '+'0'.repeat(64),{},replay)).status,401);
+ assert.equal((await push('Bearer '+token,{origin},replay)).status,403);
+ assert.equal((await push('Bearer '+token,{},replay)).status,201);
+ assert.equal((await push('Bearer '+token,{},replay)).status,200);
  const read=headers=>send('/status',{headers});
  assert.equal((await read({authorization:'Bearer '+token})).status,401);
  assert.equal((await read({})).status,401);
@@ -390,6 +398,9 @@ test('native writes require the dedicated token and only the console owner can r
  assert.equal(response.status,200);
  assert.equal(response.data.codexUsage.runs[0].totalTokens,12000);
  assert.equal(response.data.codexUsage.rolling.sampleCount,0);
+ assert.equal(response.data.codexUsage.savedReplays[0].native.fullCredits,6);
+ assert.equal(response.data.codexUsage.savedReplays[0].picard.fullCredits,6);
+ assert.equal(response.data.codexUsage.savedReplays[0].uniqueObservedCredits,6);
  const fix={...run,id:'c'.repeat(64),comparisonId:null,variant:null,recordedAt:3000,inputTokens:30,cachedInputTokens:15,outputTokens:10};
  const link={id:fix.id,followUpTo:assisted.id};
  assert.equal((await push('Bearer '+token,{},assisted)).status,201);

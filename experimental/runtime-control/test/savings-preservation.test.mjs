@@ -50,6 +50,42 @@ try{
  setAudit(valid);
  quality('baseline',false,13);assert.equal(u.overview().rolling.sampleCount,0);
  assert.equal(s.openCodexUsage('other-owner').overview().runs.length,0);
+ const beforeReplay=u.overview();
+ const costs={setup:10_000_000,work:20_000_000,coordination:30_000_000,repairs:0};
+ const replay={v:1,kind:'saved-case-replay',id:'saved-comparison',label:'Saved case',recordedAt:42,
+  sourceSha256:id(30),ledgerSha256:id(31),shared:costs,
+  native:{quality:'pass',evidenceSha256:id(32),costs:{...costs,setup:0,work:1_000_001,coordination:0}},
+  picard:{quality:'fail',evidenceSha256:id(33),costs:{...costs,setup:0,work:0,coordination:0,repairs:2_000_002}}};
+ assert.equal(u.record(replay),'saved');
+ assert.equal(u.record(replay),'duplicate');
+ assert.equal(u.record({...replay,label:'different'}),'conflict');
+ for(const invalid of [
+  {...replay,providerRef:id(3)},
+  {...replay,shared:{...costs,setup:-1}},
+  {...replay,shared:{...costs,work:1.5}},
+  {...replay,shared:{...costs,work:Number.MAX_SAFE_INTEGER}},
+  {...replay,native:{...replay.native,quality:'yes'}},
+  {...replay,picard:{...replay.picard,evidenceSha256:'mismatch'}}
+ ])assert.equal(u.record(invalid),'invalid');
+ assert.equal(u.record({v:1,kind:'quality',id:id(60),comparisonId:'test-costs',rootId:id(2),
+  initialReviewId:id(2),taskFingerprint:id(8),evidenceSha256:id(9),firstPassPassed:true,
+  finalQualified:true,repairIds:[],recheckIds:[],providerRef:null,providerModel:null}),'conflict');
+ const replaySnapshot=u.overview();
+ const {savedReplays,...regular}=replaySnapshot;
+ const {savedReplays:emptyBefore,...regularBefore}=beforeReplay;
+ assert.deepEqual(emptyBefore,[]);
+ assert.deepEqual(regular,regularBefore);
+ assert.deepEqual(s.openCodexUsage('other-owner').overview().savedReplays,[]);
+ const persisted=createRelayStore({dbPath:path});
+ try{assert.deepEqual(persisted.openCodexUsage('owner').overview().savedReplays,savedReplays);}
+ finally{persisted.close();}
+ const [saved]=savedReplays;
+ assert.equal(saved.native.fullCredits,6.1000001);
+ assert.equal(saved.picard.fullCredits,6.2000002);
+ assert.equal(saved.uniqueObservedCredits,6.3000003);
+ assert.deepEqual(saved.native.allocatedCosts,{setup:1,work:2.1000001,coordination:3,repairs:0});
+ db.prepare('INSERT INTO relay_codex_saved_replays VALUES(?,?,?,?)').run('owner','broken',43,'{');
+ assert.deepEqual(u.overview(),replaySnapshot);
  const source=readFileSync(new URL('../src/oracle-service.mjs',import.meta.url),'utf8'),start=source.indexOf('function renderCodexSavings(usage){'),end=source.indexOf('\n`;',start);assert.ok(start>0&&end>start);
  class E{constructor(tag){this.tag=tag;this.textContent='';this.children=[];}append(...n){this.children.push(...n);}replaceChildren(...n){this.children=n;}}
  const nodes=new Map(),get=id=>{if(!nodes.has(id))nodes.set(id,new E('div'));return nodes.get(id);};
@@ -65,6 +101,12 @@ try{
  assert.equal(text(get('codex-savings-headline')),'Rolling savings unavailable');
  context.input={state:'ready',...passed};vm.runInContext('renderCodexSavings(input)',context);
  assert.match(text(get('codex-savings-comparisons')),/Whole-workflow Codex estimate: 28\.4% more estimated Standard credits/);
+ context.input={state:'ready',...replaySnapshot,runs:[],comparisons:[]};vm.runInContext('renderCodexSavings(input)',context);
+ const replayCard=text(get('codex-savings-comparisons'));
+ for(const label of['Saved case · Saved-case replay','Equally automated native','Picard workflow',
+  'Recorded quality: Pass','Recorded quality: Fail','Setup:','Repairs:','Excluded from rolling savings',
+  '6.1000001','6.2000002','Unique observed spend: 6.3000003'])assert.ok(replayCard.includes(label),label);
+ assert.equal(text(get('codex-savings-headline')),'Rolling savings not yet measured');
  const workspace=admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true});
  const publicWorkspace=admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true,publicTestEnabled:true});
  const originalPreview=workspace.replace('</style>','.preview-banner{position:relative;z-index:3;padding:9px 24px;border-bottom:1px solid #303b3f;color:#dec387;font:13px system-ui}</style>').replace('<body>','<body><div class="preview-banner">Local preview · synthetic answers and metrics · no external AI calls</div>');

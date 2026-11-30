@@ -154,6 +154,25 @@ credit conversion. A correction changes its original pair rather than adding a
 new sample. Older finishing-only comparisons remain available without inventing
 missing preparation or provider usage.
 
+### Saved-case replays
+
+The existing dedicated usage key can submit a saved-case replay with
+`POST /codex/usage`. Use `v: 1`, `kind: "saved-case-replay"`, an owner-local
+slug `id`, a short `label`, a millisecond Unix `recordedAt`, lowercase SHA-256
+digests `sourceSha256` and `ledgerSha256`, and three cost allocations.
+`shared` contains the work incurred once. `native` and `picard` each contain
+`quality` (`pass`, `fail`, or `unverified`), `evidenceSha256`, and `costs`
+incurred for that side only. All three cost objects have integer `setup`,
+`work`, `coordination`, and `repairs` amounts in ten-millionths of an
+estimated Standard Codex credit. Include zero for a documented zero amount.
+
+The owner attests to the saved quality and hashed evidence. Replays appear in
+the owner's `GET /status` as `codexUsage.savedReplays`, with the latest 20
+shown. Each alternative includes shared costs once. The unique observed total
+counts shared costs once across the comparison. Exact retries are idempotent.
+Replay records are immutable and do not enter the rolling savings calculation.
+Provider-backed quality records continue to require their linked provider call.
+
 ### Prepare context before starting Codex
 
 For a self-contained brief, send the brief directly to Codex. When an existing
