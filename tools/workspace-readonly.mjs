@@ -15,6 +15,17 @@ const text=(value,max)=>typeof value==='string'&&value.length<=max;
 const integer=value=>Number.isSafeInteger(value)&&value>=0;
 function check(condition,code='invalid_workspace_response'){if(!condition)throw Error(code);}
 function keys(value,allowed,required=[]){return object(value)&&Object.keys(value).every(key=>allowed.includes(key))&&required.every(key=>Object.hasOwn(value,key));}
+function projectProviderQuota(value){
+  if(!object(value)||value.unit!=='neurons'||value.limit!==10000||!['estimated','unavailable','exhausted'].includes(value.state))return null;
+  const {state,unit,limit,used,remaining,relayRemaining,observedAt,resetsAt}=value;
+  const timestamp=time=>typeof time==='string'&&time.length===24&&Number.isFinite(Date.parse(time));
+  if(!timestamp(resetsAt)||observedAt!==null&&!timestamp(observedAt)||used!==null&&!integer(used)
+    ||[remaining,relayRemaining].some(n=>n!==null&&(!integer(n)||n>limit)))return null;
+  if(state==='estimated'&&(!timestamp(observedAt)||!integer(used)||remaining!==Math.max(0,limit-used)||!integer(relayRemaining)||relayRemaining>remaining)
+    ||state==='unavailable'&&(used!==null||remaining!==null||relayRemaining!==null)
+    ||state==='exhausted'&&(remaining!==0||relayRemaining!==0))return null;
+  return {state,unit,limit,used,remaining,relayRemaining,observedAt,resetsAt};
+}
 export function workspaceOrigin(value){
   check(process.env.NODE_TLS_REJECT_UNAUTHORIZED!=='0','tls_verification_required');
   let url;try{url=new URL(value);}catch{throw Error('invalid_origin');}
@@ -141,7 +152,8 @@ export function createReadOnlyWorkspace({origin,sessionFile,readSession,transpor
       check(v.usage.billedUsd===null||typeof v.usage.billedUsd==='number'&&Number.isFinite(v.usage.billedUsd)&&v.usage.billedUsd>=0);
       check(typeof v.usage.liveBillingVerified==='boolean');
       const jobs=v.usage.jobs.map(row=>{check(states.includes(row.state)&&integer(row.count));return {state:row.state,count:row.count};});
-      return output({observedAt:v.observedAt,ready:v.ready,blockingCode:v.blockingCode,provider:v.provider,model:v.model,limits,
+      const providerQuota=v.provider==='Cloudflare Workers AI'?projectProviderQuota(v.providerQuota):null;
+      return output({observedAt:v.observedAt,ready:v.ready,blockingCode:v.blockingCode,provider:v.provider,model:v.model,limits,...(providerQuota?{providerQuota}:{}),
         usage:{jobs,measuredTokens:v.usage.measuredTokens??null,billedUsd:v.usage.billedUsd??null,liveBillingVerified:v.usage.liveBillingVerified===true}});
     },
     async list(args={}){

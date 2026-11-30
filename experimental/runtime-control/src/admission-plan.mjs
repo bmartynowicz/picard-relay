@@ -2,7 +2,7 @@
 // durable one-use approval are enforced separately by admission-handler/store.
 import {canonical,digest,payloadHash,validateWork,validReusableApprovalShape} from './protocol.mjs';
 import {createHash} from 'node:crypto';
-import {validCostEnrollmentMetadata} from './admission-enrollment.mjs';
+import {GROQ_ASSISTANT_ID,supportedAdmissionAssistant,validAdmissionEnrollment} from './admission-enrollment.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===[...keys].sort().join(',');
 const text=(v,max)=>typeof v==='string'&&v.length>0&&v.length<=max;
@@ -16,7 +16,7 @@ const stop=code=>{throw Object.assign(new Error(code),{code});};
 // Stable client IDs make a lost draft response recoverable without new work.
 export async function planWorkspaceDraft({body,binding,at,grantId}={}){
  if(!exact(body,['requestId','taskId','title','requestText','context','purpose'])||!uuid(body.requestId)||!uuid(grantId)||!integer(at)||!text(body.title,200)||!body.title.trim()||typeof body.taskId!=='string'||body.taskId.length>200||!text(body.requestText,4000)||!body.requestText.trim()||typeof body.context!=='string'||body.context.length>4000||!['public-source-review','sanitized-source-proposal'].includes(body.purpose))stop('request_invalid');
- if(!text(binding?.ownerId,200)||binding.assistantId!=='groq:openai/gpt-oss-20b'||!hex(binding.enrollmentId)||!hex(binding.configurationSha256))stop('admission_configuration_invalid');
+ if(!text(binding?.ownerId,200)||!supportedAdmissionAssistant(binding.assistantId)||!hex(binding.enrollmentId)||!hex(binding.configurationSha256))stop('admission_configuration_invalid');
  const taskId=body.taskId||'console:'+body.requestId;
  const context={title:body.title,nextAction:'',latestFinding:body.context};
  if(Buffer.byteLength(JSON.stringify({request:body.requestText,context}))>12000)stop('request_too_large');
@@ -38,11 +38,11 @@ export function validateWorkspaceDraft(draft,binding){
 // The caller must first verify the HMAC over the entire exchange, and the
 // trusted Board must have revalidated its durable owner-approved grant. This
 // function checks binding only; the object alone is not authorization.
-export async function validateReusableBoardAttestation({payload,approval,ownerId,enrollmentId,at}={}){
+export async function validateReusableBoardAttestation({payload,approval,ownerId,enrollmentId,assistantId=GROQ_ASSISTANT_ID,at}={}){
  if(!validReusableApprovalShape(approval)||!['public-source-review','sanitized-source-proposal'].includes(approval.purpose)||!hex(enrollmentId)||approval.enrollmentId!==enrollmentId||!hex(approval.inputSha256)||!integer(approval.issuedAt)||!integer(approval.expiresAt)||!integer(at)||approval.issuedAt>at||approval.expiresAt<=at||approval.expiresAt-approval.issuedAt<1000||approval.expiresAt-approval.issuedAt>3600000)stop('approval_invalid');
  try{await validateWork(payload);}catch{stop('work_invalid');}
  const created=Date.parse(payload.request.createdAt),inputSha256=hash(canonical({requestText:payload.request.text,taskContext:payload.context}));
- if(payload.ownerId!==ownerId||payload.assistantId!=='groq:openai/gpt-oss-20b'||payload.request.answerTo!==null||created<approval.issuedAt||created>at||payload.grantExpiresAt!==approval.expiresAt||inputSha256!==approval.inputSha256)stop('scope_mismatch');
+ if(payload.ownerId!==ownerId||(!supportedAdmissionAssistant(assistantId)||payload.assistantId!==assistantId)||payload.request.answerTo!==null||created<approval.issuedAt||created>at||payload.grantExpiresAt!==approval.expiresAt||inputSha256!==approval.inputSha256)stop('scope_mismatch');
  return {purpose:approval.purpose,enrollmentId,inputSha256,issuedAt:approval.issuedAt,expiresAt:approval.expiresAt};
 }
 
@@ -60,7 +60,7 @@ export async function planReusableBoardApproval({mode,ownerId,enrollmentId,actor
  return {kind:'synthetic_reusable_approval_only',mayInvoke:false,ownerId,taskId:grant.taskId,eventId:grant.eventId,inputSha256,enrollmentId};
 }
 export function validateCatalogueSync(c){
- if(!exact(c,['v','kind','ownerId','taskId','assistantId','enrollmentId','notBefore','expiresAt','maxRequestLifetimeMs','entries'])||c.v!==1||c.kind!=='FINITE_ADMISSION_PROTOTYPE_ONLY'||!text(c.ownerId,200)||!text(c.taskId,200)||c.assistantId!=='groq:openai/gpt-oss-20b'||!hex(c.enrollmentId)||!integer(c.notBefore)||!integer(c.expiresAt)||c.expiresAt<=c.notBefore||c.expiresAt-c.notBefore>86400000||!integer(c.maxRequestLifetimeMs)||c.maxRequestLifetimeMs<1000||c.maxRequestLifetimeMs>3600000||!Array.isArray(c.entries)||c.entries.length>8||new TextEncoder().encode(canonical(c)).length>16384)stop('catalogue_invalid');
+ if(!exact(c,['v','kind','ownerId','taskId','assistantId','enrollmentId','notBefore','expiresAt','maxRequestLifetimeMs','entries'])||c.v!==1||c.kind!=='FINITE_ADMISSION_PROTOTYPE_ONLY'||!text(c.ownerId,200)||!text(c.taskId,200)||!supportedAdmissionAssistant(c.assistantId)||!hex(c.enrollmentId)||!integer(c.notBefore)||!integer(c.expiresAt)||c.expiresAt<=c.notBefore||c.expiresAt-c.notBefore>86400000||!integer(c.maxRequestLifetimeMs)||c.maxRequestLifetimeMs<1000||c.maxRequestLifetimeMs>3600000||!Array.isArray(c.entries)||c.entries.length>8||new TextEncoder().encode(canonical(c)).length>16384)stop('catalogue_invalid');
  const entryIds=new Set(),requests=new Set(),grants=new Set(),events=new Set();let total=0;
  for(const e of c.entries){
   if(!exact(e,['entryId','purpose','requestText','taskContext','inputSha256','slots'])||!slug(e.entryId)||entryIds.has(e.entryId)||!['public-source-review','sanitized-source-proposal'].includes(e.purpose)||!text(e.requestText,4000)||!exact(e.taskContext,['title','nextAction','latestFinding'])||!text(e.taskContext.title,200)||typeof e.taskContext.nextAction!=='string'||e.taskContext.nextAction.length>1500||typeof e.taskContext.latestFinding!=='string'||e.taskContext.latestFinding.length>4000||!hex(e.inputSha256)||hash(canonical({requestText:e.requestText,taskContext:e.taskContext}))!==e.inputSha256||new TextEncoder().encode(JSON.stringify({request:e.requestText,context:e.taskContext})).length>12000||!Array.isArray(e.slots)||!e.slots.length)stop('catalogue_entry_invalid');entryIds.add(e.entryId);const slots=new Set();
@@ -82,12 +82,12 @@ export async function planFiniteAdmission({mode,catalogue,costEnrollment,actor,s
  if(!exact(actor,['ownerId','approvedInputSha256','approvedAt','approvalRef'])||actor.ownerId!==c.ownerId||!text(actor.approvalRef,200)||!integer(actor.approvedAt)||!integer(at)||actor.approvedAt>at||at-actor.approvedAt>60000)stop('owner_approval_required');
  if(!exact(selection,['entryId','slotId'])||!slug(selection.entryId)||!slug(selection.slotId))stop('selection_invalid');
  const entry=c.entries.find(e=>e.entryId===selection.entryId),slot=entry?.slots.find(s=>s.slotId===selection.slotId);if(!entry||!slot)stop('selection_unavailable');if(actor.approvedInputSha256!==entry.inputSha256)stop('approval_input_changed');
- const e=costEnrollment;if(!validCostEnrollmentMetadata(e)||e.owner!==c.ownerId||e.enrolledAt>c.notBefore||await digest(canonical(e))!==c.enrollmentId)stop('enrollment_mismatch');
+ const e=costEnrollment;if(!validAdmissionEnrollment(e,c.assistantId)||e.owner!==c.ownerId||e.enrolledAt>c.notBefore||await digest(canonical(e))!==c.enrollmentId)stop('enrollment_mismatch');
  const matches=p=>p.ownerId===c.ownerId&&p.taskId===c.taskId&&p.assistantId===c.assistantId&&p.eventId===slot.eventId&&p.requestId===slot.requestId&&p.grantId===slot.grantId&&p.request.text===entry.requestText&&p.request.answerTo===null&&canonical(p.context)===canonical(entry.taskContext);
  if(existingPayload){try{await validateWork(existingPayload);}catch{stop('existing_record_invalid');}const issued=Date.parse(existingPayload.request.createdAt),life=existingPayload.grantExpiresAt-issued;if(!matches(existingPayload)||issued<c.notBefore||issued>=c.expiresAt||issued>at||existingPayload.grantExpiresAt>c.expiresAt||life<1000||life>c.maxRequestLifetimeMs)stop('existing_record_mismatch');return {kind:'existing_record_only',mayInvoke:false,intent:{v:1,payload:JSON.parse(JSON.stringify(existingPayload))},...info};}
  if(at<c.notBefore||at>=c.expiresAt)stop('catalogue_expired');
  const expires=Math.min(at+c.maxRequestLifetimeMs,c.expiresAt);if(expires-at<1000)stop('catalogue_expired');
  const p={v:1,eventId:slot.eventId,ownerId:c.ownerId,taskId:c.taskId,requestId:slot.requestId,grantId:slot.grantId,assistantId:c.assistantId,grantExpiresAt:expires,request:{text:entry.requestText,createdAt:new Date(at).toISOString(),answerTo:null},context:entry.taskContext};p.payloadHash=await payloadHash(p);await validateWork(p);
- const gate={v:3,purpose:entry.purpose,provider:'groq',model:'openai/gpt-oss-20b',accountPlan:'Free',noPaidFallback:true,harmlessTestOnly:true,maxCalls:1,owner:c.ownerId,task:c.taskId,grantId:slot.grantId,eventId:slot.eventId,approvedRequestText:entry.requestText,taskContext:entry.taskContext,approvedInputSha256:entry.inputSha256,enrollmentId:c.enrollmentId,costEnrollment:JSON.parse(JSON.stringify(e)),requestIssuedAt:at,requestExpiresAt:expires};
+ const gate={v:3,purpose:entry.purpose,provider:e.provider,model:e.model,accountPlan:'Free',noPaidFallback:true,harmlessTestOnly:true,maxCalls:1,owner:c.ownerId,task:c.taskId,grantId:slot.grantId,eventId:slot.eventId,approvedRequestText:entry.requestText,taskContext:entry.taskContext,approvedInputSha256:entry.inputSha256,enrollmentId:c.enrollmentId,costEnrollment:JSON.parse(JSON.stringify(e)),requestIssuedAt:at,requestExpiresAt:expires};
  return {kind:'synthetic_plan_only',mayInvoke:false,intent:{v:1,payload:p},gate,policy:{maxCalls:1,maxOutputTokens:512,tools:false,retries:0,paidFallback:false},...info};
 }

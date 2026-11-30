@@ -5,11 +5,11 @@ import {canonical} from './protocol.mjs';
 import {createCatalogueLoader,createLegacyBaselineLoader} from './admission-catalogue.mjs';
 import {createAdmissionStore,admissionHash,legacyMarkerName,stop} from './admission-store.mjs';
 import {readBoundAdmissionPolicy} from './admission-policy.mjs';
-import {priorGroqEnrollmentIds,recordedGroqKeyExpiry,validCostEnrollmentMetadata} from './admission-enrollment.mjs';
+import {CLOUDFLARE_ASSISTANT_ID,GROQ_ASSISTANT_ID,priorGroqEnrollmentIds,recordedGroqKeyExpiry,validAdmissionEnrollment} from './admission-enrollment.mjs';
 import {createAdmissionAssistantAdapter} from './admission-dispatch.mjs';
 import {createAdmissionHandler,createWorkspaceHandler,createPublicTestHandler,createBadgeInterestHandler} from './admission-handler.mjs';
 import {admissionConsoleHtml} from './admission-ui.mjs';
-import {groqHttpsFetch} from './https-fetch.mjs';
+import {cloudflareInferenceEndpoint,createCloudflareWorkersAI,groqHttpsFetch,validCloudflareToken} from './https-fetch.mjs';
 import {TextDecoder} from 'node:util';
 import {connect} from 'node:net';
 
@@ -125,19 +125,23 @@ export function createHistoricalModelProofReader({file,sha256}={}){
  };
 }
 
-export function createRuntimeAdmissionHandlers({workspaceEnabled=false,publicTestEnabled=false,badgeInterestEnabled=false,proxyConfigured=false,publicOrigin,auth,store,binding,origins,now,loadPolicy,currentAvailability,readHistoricalModelProof=null}){
+export function createRuntimeAdmissionHandlers({workspaceEnabled=false,publicTestEnabled=false,badgeInterestEnabled=false,proxyConfigured=false,publicOrigin,auth,store,binding,origins,now,loadPolicy,currentAvailability,readHistoricalModelProof=null,readProviderQuota=null}){
  // Public-trial origin is separate authority. The existing private picker keeps
  // its exact six-field binding and rejects every other unexpected field.
  const {publicTestOrigin,...ownerBinding}=binding;
  const handler=createAdmissionHandler({activationEnabled:true,store,auth,loadPolicy,binding:ownerBinding,origins,now,currentAvailability});
- const workspace=createWorkspaceHandler({enabled:workspaceEnabled,store,auth,loadPolicy,binding,origins,now,currentAvailability,readHistoricalModelProof});
+ const workspace=createWorkspaceHandler({enabled:workspaceEnabled,store,auth,loadPolicy,binding,origins,now,currentAvailability,readHistoricalModelProof,readProviderQuota});
  const publicTest=createPublicTestHandler({enabled:publicTestEnabled,proxyConfigured,publicOrigin,auth,store,binding,origins,now,currentAvailability,loadPolicy});
  const badgeInterest=createBadgeInterestHandler({enabled:badgeInterestEnabled,proxyConfigured,publicOrigin,store,binding,origins,now});
  return async(req,res)=>await badgeInterest(req,res)||await publicTest(req,res)||await workspace(req,res)||await handler(req,res);
 }
-export function prepareAdmissionRuntime({activationEnabled=false,config,env=process.env,now=Date.now,fetchImpl=groqHttpsFetch}={}){
+export function prepareAdmissionRuntime({activationEnabled=false,config,env=process.env,now=Date.now,fetchImpl=groqHttpsFetch,cloudflareFetchImpl}={}){
  if(activationEnabled!==true)return null;
- if(process.platform!=='linux'||config?.admissionEnabled!==true||config.consoleEnabled!==true||!config.consoleOrigins?.length||env.BRIDGE_PROVIDER!=='groq'||env.GROQ_ENABLED!=='true'||env.GROQ_ONE_SHOT!=='true'||config.assistantId!=='groq:openai/gpt-oss-20b')stop('admission_configuration_invalid');
+ const useCloudflare=env.BRIDGE_PROVIDER==='cloudflare'&&config?.assistantId===CLOUDFLARE_ASSISTANT_ID;
+ const groqConfigured=env.BRIDGE_PROVIDER==='groq'&&config?.assistantId===GROQ_ASSISTANT_ID&&env.GROQ_ENABLED==='true'&&env.GROQ_ONE_SHOT==='true';
+ if(process.platform!=='linux'||config?.admissionEnabled!==true||config.consoleEnabled!==true||!config.consoleOrigins?.length||(!groqConfigured&&!useCloudflare))stop('admission_configuration_invalid');
+ if(useCloudflare&&(env.CLOUDFLARE_ENABLED!=='true'||config.workspaceEnabled!==true||
+    env.BRIDGE_PUBLIC_TEST_ENABLED==='true'||env.BRIDGE_BADGE_INTEREST_ENABLED==='true'))stop('admission_configuration_invalid');
  if(config.admissionReusableBoardEnabled===true&&config.admissionSignedBridgeEnabled!==true)stop('admission_configuration_invalid');
  if(config.admissionMeasurementRunsEnabled===true&&config.admissionReusableBoardEnabled!==true)stop('admission_configuration_invalid');
  if(config.workspaceEnabled===true&&config.admissionReusableBoardEnabled!==true)stop('admission_configuration_invalid');
@@ -147,19 +151,33 @@ export function prepareAdmissionRuntime({activationEnabled=false,config,env=proc
  if(publicTestEnabled&&(config.workspaceEnabled!==true||env.BRIDGE_PUBLIC_TEST_PROXY!=='caddy-overwrite-v1'||!env.BRIDGE_PUBLIC_TEST_ORIGIN))stop('public_test_configuration_invalid');
  // Anchor to the EXISTING retained enrollment and key. A catalogue cannot invent
  // another enrollment to evade an old shared uncertainty/cost latch.
- const gateFile=readExistingAdmissionFile(env.GROQ_FREE_GATE_FILE),keyFile=readExistingAdmissionFile(env.GROQ_API_KEY_FILE),legacy=JSON.parse(gateFile.text),apiKey=keyFile.text.trim(),e=legacy.costEnrollment;
- if(legacy.v!==3||!validCostEnrollmentMetadata(e)||legacy.owner!==config.ownerId||legacy.task!==config.allowedTaskId||e.owner!==config.ownerId||e.keySha256!==admissionHash(apiKey)||legacy.enrollmentId!==admissionHash(canonical(e)))stop('admission_configuration_invalid');
+ const gateFile=readExistingAdmissionFile(useCloudflare?env.CLOUDFLARE_COST_ENROLLMENT_FILE:env.GROQ_FREE_GATE_FILE);
+ const keyFile=readExistingAdmissionFile(useCloudflare?env.CLOUDFLARE_API_TOKEN_FILE:env.GROQ_API_KEY_FILE);
+ const retained=JSON.parse(gateFile.text),apiKey=keyFile.text.trim();
+ const e=useCloudflare?retained:retained.costEnrollment;
+ if(!validAdmissionEnrollment(e,config.assistantId)||e.owner!==config.ownerId||e.keySha256!==admissionHash(apiKey))stop('admission_configuration_invalid');
+ const enrollmentId=admissionHash(canonical(e));
+ let cloudflare=null,analyticsFile=null;
+ if(useCloudflare){
+  analyticsFile=readExistingAdmissionFile(env.CLOUDFLARE_ANALYTICS_TOKEN_FILE);
+  const analyticsToken=analyticsFile.text.trim();
+  if(!validCloudflareToken(apiKey)||!validCloudflareToken(analyticsToken)||e.analyticsKeySha256!==admissionHash(analyticsToken))stop('admission_configuration_invalid');
+  const quota=createCloudflareWorkersAI({accountId:e.accountId,analyticsToken,now,fetchImpl:cloudflareFetchImpl});
+  cloudflare=Object.freeze({accountId:e.accountId,endpoint:cloudflareInferenceEndpoint(e.accountId),quota});
+ }else if(retained.v!==3||retained.owner!==config.ownerId||retained.task!==config.allowedTaskId||retained.enrollmentId!==enrollmentId)stop('admission_configuration_invalid');
  let groqKeyExpiresAt=null;
- if(env.GROQ_KEY_EXPIRY_FILE){
+ if(!useCloudflare&&env.GROQ_KEY_EXPIRY_FILE){
   try{groqKeyExpiresAt=recordedGroqKeyExpiry(JSON.parse(readExistingAdmissionFile(env.GROQ_KEY_EXPIRY_FILE,512).text),e.keySha256);}
   catch{/* Optional display metadata can never block startup or authorize work. */}
  }
- const markerDirectory=path.dirname(env.GROQ_ONCE_MARKER_FILE??''),binding={ownerId:config.ownerId,taskId:config.allowedTaskId,assistantId:config.assistantId,enrollmentId:legacy.enrollmentId,keySha256:e.keySha256,configurationSha256:''};
+ const markerDirectory=useCloudflare?env.CLOUDFLARE_MARKER_DIRECTORY:path.dirname(env.GROQ_ONCE_MARKER_FILE??'');
+ if(useCloudflare&&(!markerDirectory||!path.isAbsolute(markerDirectory)))stop('admission_configuration_invalid');
+ const binding={ownerId:config.ownerId,taskId:config.allowedTaskId,assistantId:config.assistantId,enrollmentId,keySha256:e.keySha256,configurationSha256:''};
  if(publicTestEnabled)binding.publicTestOrigin=env.BRIDGE_PUBLIC_TEST_ORIGIN;
  binding.configurationSha256=admissionConfigurationDigest({config,enrollmentId:binding.enrollmentId,keySha256:binding.keySha256,markerDirectory});
  const catalogueLoader=createCatalogueLoader({activationEnabled:true,file:config.admissionCatalogueFile,expectedUid:0,expectedGid:process.getgid()});
  const loadLegacyBaseline=createLegacyBaselineLoader({activationEnabled:true,file:config.admissionLegacyBaselineFile,expectedSha256:config.admissionLegacyBaselineSha256,expectedUid:0,expectedGid:process.getgid()});
- const hasReplacement=Boolean(env.GROQ_KEY_REPLACEMENT_FILE||env.GROQ_KEY_REPLACEMENT_SHA256);
+ const hasReplacement=!useCloudflare&&Boolean(env.GROQ_KEY_REPLACEMENT_FILE||env.GROQ_KEY_REPLACEMENT_SHA256);
  let history=null,legacyEnrollmentId=binding.enrollmentId;
  if(hasReplacement){
   try{history=readGroqReplacementHistory(env.GROQ_KEY_REPLACEMENT_FILE,env.GROQ_KEY_REPLACEMENT_SHA256,e);}
@@ -169,19 +187,19 @@ export function prepareAdmissionRuntime({activationEnabled=false,config,env=proc
    catch{/* The existing legacy-inventory check will require review. */}
   }
  }
- const boundFiles=history?[gateFile,keyFile,history]:[gateFile,keyFile];
+ const boundFiles=[gateFile,keyFile,...(history?[history]:[]),...(analyticsFile?[analyticsFile]:[])];
  const loadBoundFiles=()=>{for(const old of boundFiles){if(fs.realpathSync(old.file)!==old.file||fingerprint(fs.lstatSync(old.file,{bigint:true}))!==old.identity)stop('admission_configuration_changed');}return catalogueLoader();};
  const loadPolicy=()=>{if(hasReplacement&&!history)stop('groq_replacement_invalid');return loadBoundFiles();};
  readBoundAdmissionPolicy(loadBoundFiles,binding);
- const adapter=createAdmissionAssistantAdapter({activationEnabled:true,signedBridgeEnabled:config.admissionSignedBridgeEnabled===true,workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,reusableBoardEnabled:config.admissionReusableBoardEnabled===true,measurementRunsEnabled:config.admissionMeasurementRunsEnabled===true,bridgeKeyId:config.keyId,loadPolicy,binding,apiKey,markerDirectory,now,fetchImpl,priorEnrollmentIds:history?.priorEnrollmentIds});
- const groqReplacement=createGroqReplacementBridge({enabled:env.BRIDGE_GROQ_KEY_REPLACEMENT_ENABLED==='true'&&config.workspaceEnabled===true,project:e.accountLabel,enrollmentId:binding.enrollmentId,now});
+ const adapter=createAdmissionAssistantAdapter({activationEnabled:true,signedBridgeEnabled:config.admissionSignedBridgeEnabled===true,workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,reusableBoardEnabled:config.admissionReusableBoardEnabled===true,measurementRunsEnabled:config.admissionMeasurementRunsEnabled===true,bridgeKeyId:config.keyId,loadPolicy,binding,apiKey,markerDirectory,now,fetchImpl,priorEnrollmentIds:history?.priorEnrollmentIds,cloudflare});
+ const groqReplacement=createGroqReplacementBridge({enabled:!useCloudflare&&env.BRIDGE_GROQ_KEY_REPLACEMENT_ENABLED==='true'&&config.workspaceEnabled===true,project:e.accountLabel,enrollmentId:binding.enrollmentId,now});
  return {adapter,attach({store,control,auth,baseHtml}){
   if(!auth)stop('admission_configuration_invalid');
-  const admissionStore=createAdmissionStore({activationEnabled:true,dbPath:config.dbPath,relayStore:store,now,loadLegacyBaseline,legacyBinding:{...binding,enrollmentId:legacyEnrollmentId},reusableBoardEnabled:config.admissionReusableBoardEnabled===true,measurementRunsEnabled:config.admissionMeasurementRunsEnabled===true,workspaceEnabled:config.workspaceEnabled===true,reusableBinding:{ownerId:binding.ownerId,enrollmentId:binding.enrollmentId},readLegacyMarkers:names=>readLegacyAdmissionMarkers(markerDirectory,names)});
+  const admissionStore=createAdmissionStore({activationEnabled:true,dbPath:config.dbPath,relayStore:store,now,loadLegacyBaseline,legacyBinding:{...binding,enrollmentId:legacyEnrollmentId},reusableBoardEnabled:config.admissionReusableBoardEnabled===true,measurementRunsEnabled:config.admissionMeasurementRunsEnabled===true,workspaceEnabled:config.workspaceEnabled===true,reusableBinding:{ownerId:binding.ownerId,enrollmentId:binding.enrollmentId,assistantId:binding.assistantId},readLegacyMarkers:names=>readLegacyAdmissionMarkers(markerDirectory,names)});
   try{
   adapter.attachStore(admissionStore,{accepting:()=>control.accepting});
-  const handler=createRuntimeAdmissionHandlers({workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,badgeInterestEnabled,proxyConfigured:env.BRIDGE_PUBLIC_TEST_PROXY==='caddy-overwrite-v1',publicOrigin:env.BRIDGE_PUBLIC_TEST_ORIGIN,auth,store:admissionStore,binding,origins:config.consoleOrigins,now,currentAvailability:adapter.availability,loadPolicy,readHistoricalModelProof:createHistoricalModelProofReader({file:env.BRIDGE_HISTORICAL_MODEL_RESULTS_FILE,sha256:env.BRIDGE_HISTORICAL_MODEL_RESULTS_SHA256})});
-  return {handler,groqKeyExpiresAt,groqReplacement,gradeResult:config.workspaceEnabled===true?input=>{admissionStore.recordAttempt(admissionHash(canonical([binding.ownerId,'quality-grades'])));return admissionStore.saveWorkspaceGrade(input);}:null,readGrade:config.workspaceEnabled===true?ref=>admissionStore.workspaceGrade(ref):null,html:admissionConsoleHtml(baseHtml,{activationEnabled:true,workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled}),dispatchStore:{...store,claimNext:input=>adapter.claimNext(input)},close:()=>admissionStore.close()};
+  const handler=createRuntimeAdmissionHandlers({workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,badgeInterestEnabled,proxyConfigured:env.BRIDGE_PUBLIC_TEST_PROXY==='caddy-overwrite-v1',publicOrigin:env.BRIDGE_PUBLIC_TEST_ORIGIN,auth,store:admissionStore,binding,origins:config.consoleOrigins,now,currentAvailability:adapter.availability,loadPolicy,readProviderQuota:cloudflare?.quota.read,readHistoricalModelProof:createHistoricalModelProofReader({file:env.BRIDGE_HISTORICAL_MODEL_RESULTS_FILE,sha256:env.BRIDGE_HISTORICAL_MODEL_RESULTS_SHA256})});
+  return {handler,groqKeyExpiresAt:useCloudflare?undefined:groqKeyExpiresAt,groqReplacement,readProviderQuota:cloudflare?.quota.read,start:cloudflare?.quota.start,gradeResult:config.workspaceEnabled===true?input=>{admissionStore.recordAttempt(admissionHash(canonical([binding.ownerId,'quality-grades'])));return admissionStore.saveWorkspaceGrade(input);}:null,readGrade:config.workspaceEnabled===true?ref=>admissionStore.workspaceGrade(ref):null,html:admissionConsoleHtml(baseHtml,{activationEnabled:true,workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,cloudflareEnabled:useCloudflare}),dispatchStore:{...store,claimNext:input=>adapter.claimNext(input)},close:()=>{cloudflare?.quota.stop();admissionStore.close();}};
   }catch{admissionStore.close();stop('admission_configuration_invalid');}
  }};
 }

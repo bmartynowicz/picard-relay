@@ -16,10 +16,10 @@ export function recentJobReason(state,lastError,resultAvailable){
  if(state==='completed')return resultAvailable?'completed':'result_missing';
  if(state==='cancelled'||['owner_revoked','scope_revoked','scope_revoked_or_expired'].includes(code))return 'scope_revoked';
  if(code==='scope_expired')return 'scope_expired';
- if(code==='groq_quota_exhausted')return 'provider_quota';
+ if(['groq_quota_exhausted','cloudflare_quota_exhausted','cloudflare_quota_unavailable'].includes(code))return 'provider_quota';
  if(code==='groq_payment_required')return 'provider_payment';
  if(['groq_free_scope_unavailable','groq_once_allowance_unavailable','groq_cost_enrollment_stopped'].includes(code))return 'approval_unavailable';
- if(['groq_request_rejected','groq_scope_mismatch'].includes(code))return 'request_rejected';
+ if(['groq_request_rejected','cloudflare_rate_limited','groq_scope_mismatch'].includes(code))return 'request_rejected';
  return state==='failed'||state==='blocked'?'recorded_failure':'unknown';
 }
 

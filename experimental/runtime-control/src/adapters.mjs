@@ -1,4 +1,4 @@
-import {groqReviewProfile} from './admission-enrollment.mjs';
+import {CLOUDFLARE_MODEL,groqReviewProfile} from './admission-enrollment.mjs';
 // Adapter boundaries, v2. All board and assistant methods are async,
 // because the real D1-backed adapters are asynchronous. The local SQLite
 // fixture implements the same async contract; it is not a claim that
@@ -16,7 +16,8 @@ export class InvocationIncompleteError extends Error {
 export function sanitizeProviderUsage(value){
  const keys='inputTokens,model,outputTokens,provider,totalTokens,v';
  return value&&Object.keys(value).sort().join(',')===keys&&value.v===1
-  &&value.provider==='groq'&&typeof value.model==='string'&&groqReviewProfile(value.model,{alternateModelsEnabled:true})!==null
+  &&(value.provider==='cloudflare'?value.model===CLOUDFLARE_MODEL:
+    value.provider==='groq'&&typeof value.model==='string'&&groqReviewProfile(value.model,{alternateModelsEnabled:true})!==null)
   &&[value.inputTokens,value.outputTokens,value.totalTokens].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1_000_000_000)
   &&value.totalTokens>0&&value.totalTokens===value.inputTokens+value.outputTokens
   ?{...value}:null;
@@ -33,7 +34,7 @@ const DIAGNOSTIC_PHASES=Object.freeze({
  result_commit:['result_commit_started','result_commit_failed'],completion_commit:['completion_commit_started','completion_commit_failed'],
  unknown:['unknown','diagnostic_persistence_failed'],
 });
-const FAILURE_CODES=new Set(['dispatcher_error','board_adapter_unavailable','assistant_adapter_unavailable','invocation_in_progress','invocation_outcome_uncertain','identity_mismatch','scope_revoked_or_expired','scope_revoked','scope_expired','owner_revoked','status_change_forbidden','claim_mismatch','idempotency_conflict','duplicate_response','invalid_reply','invalid_outcome','result_missing','groq_free_scope_unavailable','groq_scope_mismatch','groq_cancelled_before_send','groq_input_too_large','groq_once_allowance_unavailable','groq_cost_enrollment_stopped','groq_quota_exhausted','groq_payment_required','groq_request_rejected','groq_outcome_uncertain','groq_output_incomplete']);
+const FAILURE_CODES=new Set(['dispatcher_error','board_adapter_unavailable','assistant_adapter_unavailable','invocation_in_progress','invocation_outcome_uncertain','identity_mismatch','scope_revoked_or_expired','scope_revoked','scope_expired','owner_revoked','status_change_forbidden','claim_mismatch','idempotency_conflict','duplicate_response','invalid_reply','invalid_outcome','result_missing','groq_free_scope_unavailable','groq_scope_mismatch','groq_cancelled_before_send','groq_input_too_large','groq_once_allowance_unavailable','groq_cost_enrollment_stopped','groq_quota_exhausted','cloudflare_rate_limited','cloudflare_quota_exhausted','cloudflare_quota_unavailable','groq_payment_required','groq_request_rejected','groq_outcome_uncertain','groq_output_incomplete']);
 const FINISH_REASONS=new Set(['stop','length','tool_calls','function_call','content_filter']);
 export const invocationFailureCode=value=>FAILURE_CODES.has(value)?value:'dispatcher_error';
 export function sanitizeInvocationDiagnostic(value){

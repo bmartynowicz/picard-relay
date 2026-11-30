@@ -1,3 +1,4 @@
+import {supportedAdmissionAssistant} from './admission-enrollment.mjs';
 // Dispatcher, v2. Genuinely async, reconciling, production validated.
 // - Awaits getTaskContext, assistant answer, appendReply and completion.
 // - If a claim already has a response_id, it reconciles: it does not call
@@ -33,15 +34,15 @@ export function createDispatcher({
     if (!claim) return { status: 'idle' };
     const { request_id: requestId, owner, task, attempt } = claim;
     let heartbeat=null;const controller=new AbortController();
-    const groq=assistantAdapter.assistantId==='groq:openai/gpt-oss-20b';
+    const externalReview=supportedAdmissionAssistant(assistantAdapter.assistantId);
     let diagnostic=sanitizeInvocationDiagnostic({phase:'pre_send',code:'context_unavailable'});
-    const observe=value=>{diagnostic=sanitizeInvocationDiagnostic({...diagnostic,...value});try{if(groq&&store.recordInvocationDiagnostic)store.recordInvocationDiagnostic({requestId,attempt,workerId,diagnostic});}catch{diagnostic=sanitizeInvocationDiagnostic({...diagnostic,phase:'unknown',code:'diagnostic_persistence_failed'});throw withInvocationDiagnostic(Object.assign(Error('groq_outcome_uncertain'),{code:'groq_outcome_uncertain'}),diagnostic);}};
+    const observe=value=>{diagnostic=sanitizeInvocationDiagnostic({...diagnostic,...value});try{if(externalReview&&store.recordInvocationDiagnostic)store.recordInvocationDiagnostic({requestId,attempt,workerId,diagnostic});}catch{diagnostic=sanitizeInvocationDiagnostic({...diagnostic,phase:'unknown',code:'diagnostic_persistence_failed'});throw withInvocationDiagnostic(Object.assign(Error('groq_outcome_uncertain'),{code:'groq_outcome_uncertain'}),diagnostic);}};
     try {
       const context = await boardAdapter.getTaskContext({ owner, task, requestId });
       // Reconciliation: reply already committed, completion was lost.
       // Do not re-invoke, do not create a second reply.
       if (context.responseId || claim.response_id) {
-        if(groq)observe({phase:'completion_commit',code:'completion_commit_started'});
+        if(externalReview)observe({phase:'completion_commit',code:'completion_commit_started'});
         const existing = boardAdapter.getReplyByRequestId ? await boardAdapter.getReplyByRequestId(requestId) : null;
         await store.markCompleted({ requestId, attempt, workerId });
         return { status: 'reconciled', requestId, attempt, replyId: existing ? existing.reply_id : (context.responseId || claim.response_id) };
@@ -49,27 +50,27 @@ export function createDispatcher({
       // v3 production store records the invocation boundary before external I/O.
       // An expired invocation without a durable result becomes uncertain, never
       // an automatic second model call. The original local v2 fixtures omit it.
-      if(groq)observe({phase:'pre_send',code:'context_validated'});
+      if(externalReview)observe({phase:'pre_send',code:'context_validated'});
       try{if(store.startInvocation)await store.startInvocation({requestId,attempt,workerId});}catch(e){diagnostic=sanitizeInvocationDiagnostic({...diagnostic,phase:'pre_send',code:'invocation_boundary_failed'});throw e;}
       if(store.renewLease)heartbeat=setInterval(()=>{Promise.resolve(store.renewLease({requestId,attempt,workerId,claimTtlMs})).catch(()=>controller.abort());},Math.max(250,Math.floor(claimTtlMs/3)));
-      const answer = await assistantAdapter.answer({ owner, task, requestId, requestText: context.requestText, context, attempt, invocationId:requestId, signal:controller.signal,...(groq?{onDiagnostic:observe}:{}) });
-      if(groq)observe({phase:'result_commit',code:'result_commit_started'});
+      const answer = await assistantAdapter.answer({ owner, task, requestId, requestText: context.requestText, context, attempt, invocationId:requestId, signal:controller.signal,...(externalReview?{onDiagnostic:observe}:{}) });
+      if(externalReview)observe({phase:'result_commit',code:'result_commit_started'});
       const persisted = await boardAdapter.appendReply({
         owner: answer.owner, task: answer.task, requestId: answer.requestId,
         attempt: answer.attempt, workerId, eventId: answer.eventId, kind: answer.kind,
         outcomeKind: answer.outcomeKind ?? null, body: answer.body, statusChange: answer.statusChange ?? null,
-        ...(groq?{providerUsage:answer.providerUsage??null}:{}),
+        ...(externalReview?{providerUsage:answer.providerUsage??null}:{}),
       });
-      if(groq)observe({phase:'completion_commit',code:'completion_commit_started'});
+      if(externalReview)observe({phase:'completion_commit',code:'completion_commit_started'});
       await store.markCompleted({ requestId, attempt, workerId });
       return { status: 'completed', requestId, attempt, replayed: persisted.replayed, replyId: persisted.reply.reply_id };
     } catch (e) {
       const code = invocationFailureCode(e?.code);
-      if(groq){diagnostic=sanitizeInvocationDiagnostic(invocationDiagnostic(e)??{...diagnostic,code:diagnostic.code==='result_commit_started'?'result_commit_failed':diagnostic.code==='completion_commit_started'?'completion_commit_failed':diagnostic.code});}
+      if(externalReview){diagnostic=sanitizeInvocationDiagnostic(invocationDiagnostic(e)??{...diagnostic,code:diagnostic.code==='result_commit_started'?'result_commit_failed':diagnostic.code==='completion_commit_started'?'completion_commit_failed':diagnostic.code});}
       const isBlocked = e instanceof AdapterBlockedError || ['identity_mismatch', 'scope_revoked_or_expired', 'status_change_forbidden', 'claim_mismatch', 'idempotency_conflict', 'duplicate_response'].includes(code);
       let persisted=null;
       try {
-        const failure={requestId,attempt,workerId,error:code,...(groq?{diagnostic}:{})};
+        const failure={requestId,attempt,workerId,error:code,...(externalReview?{diagnostic}:{})};
         if (isBlocked) persisted=await store.markBlocked(failure);
         else persisted=await store.markFailed(failure);
       } catch {}
@@ -79,7 +80,7 @@ export function createDispatcher({
       // A known incomplete response may settle only after its terminal failure
       // is durable. Persistence failure, spoofed errors and legacy uncertain
       // records never acknowledge an enrollment stop or create retry authority.
-      if(groq&&isIncompleteInvocation(e)&&persisted?.state==='failed'&&persisted.event_id===requestId){
+      if(externalReview&&isIncompleteInvocation(e)&&persisted?.state==='failed'&&persisted.event_id===requestId){
         const saved=decodeInvocationError(persisted.last_error);
         if(saved.code==='groq_output_incomplete'&&isIncompleteDiagnostic(saved.diagnostic)&&typeof assistantAdapter.finalizeIncomplete==='function'){
           try{await assistantAdapter.finalizeIncomplete({requestId,error:e,failureReceipt:persisted});}catch{/* Preserve failure and any remaining stop; never retry. */}

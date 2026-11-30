@@ -4,7 +4,7 @@ This page describes the current source contract. Installation-specific settings 
 
 | Area | Supported now | Limit / consequence |
 | --- | --- | --- |
-| Provider | Fixed Groq `openai/gpt-oss-20b` text proposals | No other live provider, automatic model selection or paid fallback. |
+| Provider | Installed default is Groq `openai/gpt-oss-20b`. An explicitly enrolled relay instance can use Cloudflare `@cf/openai/gpt-oss-120b`. | One provider per instance, with exact request approval and no automatic model selection or paid fallback. |
 | Requests | Exact approved, bounded, one-shot requests | V1 supports owner text drafts with exact approval. No autonomous task loop or automatic renewal. |
 | Finite admission | At most 8 catalogue entries and 8 slots total | One configured owner/task scope; catalogue validity at most 24 hours, individual request lifetime at most 1 hour. Enrolling new work is an operator task. |
 | Request input | Request text at most 4,000 characters; bounded context and encoded sizes | See validators for UTF-8 byte limits and exact schemas. |
