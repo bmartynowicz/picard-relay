@@ -28,6 +28,7 @@ the [local demo](QUICKSTART.md#try-it-locally) uses synthetic answers only.
 | Connect a task board | [Owner-approved handoff contract](../integrations/README.md) |
 | Qualify an alternate model without changing normal requests | [Groq model-evaluation pilot](GROQ-MODEL-EVALUATION.md) |
 | Configure the opt-in Cloudflare hosted provider | [Cloudflare Workers AI](CLOUDFLARE-WORKERS-AI.md) |
+| Evaluate free-provider selection against native work | [Provider selection pilot](PROVIDER-SELECTOR.md) |
 | Offer a bounded public test from your relay | [Public trial controls and limits](PUBLIC-TRIAL.md) |
 | Check limitations, bugs or feature requests | [Limitations](LIMITATIONS.md) · [Known work](WORK-REGISTER.md) · [Dated verification](STATUS.md) |
 
