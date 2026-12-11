@@ -1,4 +1,4 @@
-import {GROQ_ASSISTANT_ID,supportedAdmissionAssistant} from './admission-enrollment.mjs';
+import {GROQ_ASSISTANT_ID,RETIRED_OPENAI_ASSISTANT_ID,supportedAdmissionAssistant} from './admission-enrollment.mjs';
 // Disabled admission extension. Reuses existing ledger tables without migration.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -231,7 +231,8 @@ function createStore({dbPath,now=Date.now,randomNonce=()=>randomBytes(32).toStri
    if(!exact(record,['v','source','approval','workSha256'])||record.v!==1||record.source!==source||!validReusableApprovalShape(a)||!['public-source-review','sanitized-source-proposal'].includes(a.purpose)||!hex(a.enrollmentId)||!hex(a.inputSha256)||!integer(a.issuedAt)||!integer(a.expiresAt)||a.expiresAt-a.issuedAt<1000||a.expiresAt-a.issuedAt>3600000||!db.prepare('SELECT 1 FROM relay_nonces WHERE nonce=? AND expires=?').get(assoc,ASSOCIATION_EXPIRY)||record.workSha256!==admissionHash(row.payload_json)||canonical(p)!==row.payload_json||p.ownerId!==reusableBinding.ownerId||row.owner!==p.ownerId||row.task!==p.taskId||row.message_id!==p.requestId||row.grant_id!==p.grantId||row.grant_expires!==a.expiresAt||p.grantExpiresAt!==a.expiresAt||row.payload_hash!==p.payloadHash||admissionHash(canonical({requestText:p.request?.text,taskContext:p.context}))!==a.inputSha256)stop('existing_record_invalid');
    const copy={...p};delete copy.payloadHash;const issued=Date.parse(p.request?.createdAt);
    const associations=db.prepare('SELECT nonce,expires FROM relay_nonces WHERE nonce GLOB ? LIMIT 2').all(PREFIX+'enrollment:*:'+eventId);
-   if(associations.length!==1||associations[0].nonce!==assoc||associations[0].expires!==ASSOCIATION_EXPIRY||p.eventId!==eventId||!supportedAdmissionAssistant(p.assistantId)||admissionHash(canonical([p.ownerId,p.taskId,p.requestId]))!==eventId||admissionHash(canonical(copy))!==p.payloadHash||!integer(issued)||issued<a.issuedAt||issued>=a.expiresAt||a.issuedAt>clock()||issued>clock())stop('existing_record_invalid');
+   const retiredOwnerRequest=source==='authenticated-owner-console'&&p.assistantId===RETIRED_OPENAI_ASSISTANT_ID;
+   if(associations.length!==1||associations[0].nonce!==assoc||associations[0].expires!==ASSOCIATION_EXPIRY||p.eventId!==eventId||(!retiredOwnerRequest&&!supportedAdmissionAssistant(p.assistantId))||admissionHash(canonical([p.ownerId,p.taskId,p.requestId]))!==eventId||admissionHash(canonical(copy))!==p.payloadHash||!integer(issued)||issued<a.issuedAt||issued>=a.expiresAt||a.issuedAt>clock()||issued>clock())stop('existing_record_invalid');
    if(a.v===2&&(source!=='authenticated-reusable-board'||!db.prepare('SELECT 1 FROM relay_nonces WHERE nonce=? AND expires=?').get(PREFIX+'measurement-run:'+p.ownerId+':'+a.measurementRunId+':'+admissionHash(canonical({eventId:p.eventId,payloadHash:p.payloadHash,envelope:a.measurementEnvelopeSha256})),ASSOCIATION_EXPIRY)))stop('existing_record_invalid');
    return {row,payload:p,approval:a,source};
   }catch{stop('existing_record_invalid');}

@@ -4,8 +4,9 @@ import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {request} from 'node:http';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {fixture,origin,syntheticLegacyBaseline} from '../../../test/fixtures/admission-fixture.mjs';
-import {OPENAI_ASSISTANT_ID,OPENAI_MODEL,OPENAI_RESERVATION_MICROS,OPENAI_RESPONSES_ENDPOINT,validOpenaiEnrollment,openaiCreditEvidenceCurrent} from '../src/admission-enrollment.mjs';
+import {OPENAI_ASSISTANT_ID,OPENAI_MODEL,OPENAI_RESERVATION_MICROS,OPENAI_RESPONSES_ENDPOINT,RETIRED_OPENAI_ASSISTANT_ID,RETIRED_OPENAI_MODEL,supportedAdmissionAssistant,validOpenaiEnrollment,openaiCreditEvidenceCurrent} from '../src/admission-enrollment.mjs';
 import {admissionConfigurationDigest,prepareAdmissionRuntime} from '../src/admission-runtime.mjs';
 import {admissionHash} from '../src/admission-store.mjs';
 import {openaiHttpsFetch} from '../src/https-fetch.mjs';
@@ -26,7 +27,8 @@ test('credit evidence has a fixed funding ceiling and an expiry, and the opt-in 
  assert.equal(validOpenaiEnrollment(e),true);
  assert.equal(validOpenaiEnrollment({...e,budgetMicros:5000001}),false);
  assert.equal(validOpenaiEnrollment({...e,creditBalanceMicros:OPENAI_RESERVATION_MICROS-1}),false);
- assert.equal(validOpenaiEnrollment({...e,model:'gpt-5-mini'}),false);
+ assert.equal(validOpenaiEnrollment({...e,model:RETIRED_OPENAI_MODEL}),false);
+ assert.equal(supportedAdmissionAssistant(RETIRED_OPENAI_ASSISTANT_ID),false);
  assert.equal(openaiCreditEvidenceCurrent(e,at),true);
  assert.equal(openaiCreditEvidenceCurrent(e,e.verifiedAt+86400000),false);
  assert.equal(openaiCreditEvidenceCurrent({...e,creditExpiresAt:at+30000},at,30000),false);
@@ -35,7 +37,7 @@ test('credit evidence has a fixed funding ceiling and an expiry, and the opt-in 
  await assert.rejects(openaiHttpsFetch('https://fixture.invalid/v1/responses',{}),/transport_endpoint_rejected/);
  const html=admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true,openaiEnabled:true});
  assert.match(html,/<dt>OpenAI availability<\/dt>/);
- assert.match(html,/OpenAI · GPT-5 mini/);
+ assert.match(html,/OpenAI · GPT-6 Luna/);
  assert.doesNotMatch(admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true}),/<dt>OpenAI availability<\/dt>/);
 });
 
@@ -79,6 +81,7 @@ async function startFixture(t,{budget=5000000,outcome='answer'}={}){
    assert.equal(options.headers['OpenAI-Project'],e.projectId);
    const body=JSON.parse(options.body);
    assert.equal(body.model,OPENAI_MODEL);
+   assert.deepEqual(body.reasoning,{effort:'none'});
    assert.equal(body.max_output_tokens,4096);
    assert.equal(body.service_tier,'default');
    assert.equal(body.store,false);
@@ -141,7 +144,36 @@ async function startFixture(t,{budget=5000000,outcome='answer'}={}){
   assert.fail(JSON.stringify(result.body));
  }
  await start();
- return {send,approve,waitFor,restart,stop:()=>service.shutdown(),latch,tick:f.tick,calls:()=>calls};
+ return {send,approve,waitFor,restart,start,stop:()=>service.shutdown(),latch,tick:f.tick,calls:()=>calls,dbPath:f.dbPath};
+}
+
+function saveFixtureAsRetiredRequest(dbPath,ref){
+ const db=new DatabaseSync(dbPath);
+ try{
+  const row=db.prepare('SELECT payload_json,result_json FROM relay_jobs WHERE event_id=?').get(ref);
+  const payload=JSON.parse(row.payload_json);
+  payload.assistantId=RETIRED_OPENAI_ASSISTANT_ID;
+  delete payload.payloadHash;
+  payload.payloadHash=admissionHash(canonical(payload));
+  const payloadJson=canonical(payload);
+  const result=JSON.parse(row.result_json);
+  result.assistantId=RETIRED_OPENAI_ASSISTANT_ID;
+  result.payloadHash=payload.payloadHash;
+  result.body='[OpenAI / '+RETIRED_OPENAI_MODEL+']\nSynthetic answer.';
+  result.providerUsage.model=RETIRED_OPENAI_MODEL;
+  const prefix='picard-admission:v1:';
+  const approvalPrefix=prefix+'owner-console:'+ref+':';
+  const {nonce}=db.prepare('SELECT nonce FROM relay_nonces WHERE nonce GLOB ?').get(approvalPrefix+'*');
+  const record=JSON.parse(Buffer.from(nonce.slice(approvalPrefix.length),'base64url').toString('utf8'));
+  const oldAssociation=prefix+'enrollment:'+record.approval.enrollmentId+':'+ref;
+  record.approval.enrollmentId='f'.repeat(64);
+  record.workSha256=admissionHash(payloadJson);
+  db.exec('BEGIN');
+  db.prepare('UPDATE relay_jobs SET payload_json=?,payload_hash=?,result_json=? WHERE event_id=?').run(payloadJson,payload.payloadHash,canonical(result),ref);
+  db.prepare('UPDATE relay_nonces SET nonce=? WHERE nonce=?').run(approvalPrefix+Buffer.from(canonical(record)).toString('base64url'),nonce);
+  db.prepare('UPDATE relay_nonces SET nonce=? WHERE nonce=?').run(prefix+'enrollment:'+record.approval.enrollmentId+':'+ref,oldAssociation);
+  db.exec('COMMIT');
+ }finally{db.close();}
 }
 
 test('the private owner workspace dispatches exactly once and keeps the reserved budget through restart',linuxOnly,async t=>{
@@ -153,7 +185,7 @@ test('the private owner workspace dispatches exactly once and keeps the reserved
   assert.equal(f.calls(),0);
   const {ref,exact}=await f.approve();
   const saved=await f.waitFor(ref,'completed');
-  assert.match(saved.result.body,/\[OpenAI \/ gpt-5-mini-2025-08-07\]\nSynthetic answer\./);
+  assert.equal(saved.result.body,'[OpenAI / '+OPENAI_MODEL+']\nSynthetic answer.');
   assert.equal(saved.provenance.providerUsage.requestId,'req_synthetic_1');
   assert.equal(saved.provenance.providerUsage.totalTokens,100);
   await f.send('/workspace/requests',exact);
@@ -162,6 +194,26 @@ test('the private owner workspace dispatches exactly once and keeps the reserved
   await f.restart();
   assert.equal((await f.send('/workspace/config')).body.ready,false);
   assert.equal((await f.send('/workspace/requests/'+ref)).body.result.sha256,saved.result.sha256);
+  assert.equal(f.calls(),1);
+ }finally{await f.stop();}
+});
+
+test('an approved GPT-5 mini result remains readable and reserved after switching to GPT-6 Luna',linuxOnly,async t=>{
+ const f=await startFixture(t,{budget:OPENAI_RESERVATION_MICROS});
+ try{
+  const {ref}=await f.approve();
+  await f.waitFor(ref,'completed');
+  await f.stop();
+  saveFixtureAsRetiredRequest(f.dbPath,ref);
+  await f.start();
+  const historical=await f.send('/workspace/requests/'+ref);
+  assert.equal(historical.status,200);
+  assert.equal(historical.body.result.body,'[OpenAI / '+RETIRED_OPENAI_MODEL+']\nSynthetic answer.');
+  assert.equal(historical.body.provenance.providerUsage.model,RETIRED_OPENAI_MODEL);
+  assert.equal(historical.body.provenance.providerUsage.requestId,'req_synthetic_1');
+  const current=(await f.send('/workspace/config')).body;
+  assert.equal(current.model,OPENAI_MODEL);
+  assert.equal(current.ready,false);
   assert.equal(f.calls(),1);
  }finally{await f.stop();}
 });

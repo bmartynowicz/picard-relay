@@ -7,7 +7,7 @@ import {AdmissionError,admissionHash,stop,PUBLIC_TEST_REQUEST,PUBLIC_TEST_CONTEX
 import {isIP} from 'node:net';
 import {recentJobReason} from './relay-store.mjs';
 import {sanitizeProviderUsage} from './adapters.mjs';
-import {CLOUDFLARE_ASSISTANT_ID,CLOUDFLARE_MODEL,OPENAI_ASSISTANT_ID,OPENAI_MODEL,validCostEnrollmentMetadata} from './admission-enrollment.mjs';
+import {CLOUDFLARE_ASSISTANT_ID,CLOUDFLARE_MODEL,OPENAI_ASSISTANT_ID,OPENAI_MODEL,RETIRED_OPENAI_ASSISTANT_ID,RETIRED_OPENAI_MODEL,validCostEnrollmentMetadata} from './admission-enrollment.mjs';
 
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===[...keys].sort().join(',');
 const headers={'Cache-Control':'no-store, private','Pragma':'no-cache','Content-Type':'application/json; charset=utf-8','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
@@ -191,12 +191,15 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
   const row=store.get(ref);if(!row||row.owner!==binding.ownerId)stop('not_registered');
   let p;try{p=JSON.parse(row.payload_json);await validateWork(p);}catch{stop('existing_record_invalid');}
   if(p.ownerId!==binding.ownerId||p.eventId!==ref||row.task!==p.taskId||row.message_id!==p.requestId||row.grant_id!==p.grantId||row.payload_hash!==p.payloadHash||row.grant_expires!==p.grantExpiresAt||!knownStates.includes(row.state))stop('existing_record_invalid');
+  const approved=store.readHistoricalWork(ref);
+  const retiredOpenai=usesOpenai&&p.assistantId===RETIRED_OPENAI_ASSISTANT_ID;
   let historicalGate=null;
-  if(p.assistantId!==binding.assistantId){
+  if(retiredOpenai){
+   if(approved?.source!=='authenticated-owner-console'||approved.payload.assistantId!==p.assistantId||['queued','claimed','invoking'].includes(row.state))stop('existing_record_invalid');
+  }else if(p.assistantId!==binding.assistantId){
    if(typeof readHistoricalModelProof!=='function')stop('existing_record_invalid');
    historicalGate=validateHistoricalModelProof(readHistoricalModelProof(ref),p,row,binding,now());
   }
-  const approved=store.readHistoricalWork(ref);
   const response={v:1,ref,state:row.state,observedAt:new Date(now()).toISOString(),createdAt:row.created_at,updatedAt:row.updated_at,request:{title:p.context.title,text:p.request.text,context:p.context.latestFinding,taskId:p.taskId},resultAvailable:false,reasonCode:recentJobReason(row.state,row.last_error,row.state==='completed'&&!!row.result_json),review:store.workspaceReview(ref),provenance:{model:p.assistantId,requestId:p.requestId,inputSha256:admissionHash(canonical({requestText:p.request.text,taskContext:p.context})),payloadSha256:p.payloadHash,approvedAt:historicalGate?.requestIssuedAt??approved?.approval.issuedAt??Date.parse(p.request.createdAt),expiresAt:p.grantExpiresAt,maxOutputTokens:historicalGate?.maxCompletionTokens??(approved?.approval.maxCompletionTokens===4096?4096:512),source:historicalGate?'Operator-verified historical model result':approved?.source==='authenticated-owner-console'?'Owner console':approved?.source==='authenticated-reusable-board'?'Signed task board':'Enrolled request',measuredTokens:null,billedUsd:null}};
   try{response.grade=store.workspaceGrade(ref);}catch{response.grade=null;} // Quality metadata cannot block intact answer recovery or rank reads.
   if(row.state==='completed'){
@@ -206,6 +209,7 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
    response.resultAvailable=true;response.result={body:r.body,kind:r.outcome.kind,sha256:resultSha256};
    const usage=sanitizeProviderUsage(r.providerUsage);
    if(historicalGate&&(!usage||usage.model!==historicalGate.model))stop('existing_record_invalid');
+   if(retiredOpenai&&usage?.model!==RETIRED_OPENAI_MODEL)stop('existing_record_invalid');
    if(usage){response.provenance.measuredTokens=usage.totalTokens;response.provenance.providerUsage=usage;}
   }
   return response;

@@ -1,4 +1,4 @@
-import {CLOUDFLARE_MODEL,OPENAI_MODEL,groqReviewProfile} from './admission-enrollment.mjs';
+import {CLOUDFLARE_MODEL,OPENAI_MODEL,RETIRED_OPENAI_MODEL,groqReviewProfile} from './admission-enrollment.mjs';
 // Adapter boundaries, v2. All board and assistant methods are async,
 // because the real D1-backed adapters are asynchronous. The local SQLite
 // fixture implements the same async contract; it is not a claim that
@@ -17,7 +17,7 @@ export function sanitizeProviderUsage(value){
  const isOpenai=value?.provider==='openai';
  const keys=isOpenai?'inputTokens,model,outputTokens,provider,requestId,totalTokens,v':'inputTokens,model,outputTokens,provider,totalTokens,v';
  return value&&Object.keys(value).sort().join(',')===keys&&value.v===1
-  &&(isOpenai?value.model===OPENAI_MODEL&&typeof value.requestId==='string'&&/^req_[A-Za-z0-9_-]{1,128}$/.test(value.requestId):
+  &&(isOpenai?[OPENAI_MODEL,RETIRED_OPENAI_MODEL].includes(value.model)&&typeof value.requestId==='string'&&/^req_[A-Za-z0-9_-]{1,128}$/.test(value.requestId):
     value.provider==='cloudflare'?value.model===CLOUDFLARE_MODEL:
     value.provider==='groq'&&typeof value.model==='string'&&groqReviewProfile(value.model,{alternateModelsEnabled:true})!==null)
   &&[value.inputTokens,value.outputTokens,value.totalTokens].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1_000_000_000)

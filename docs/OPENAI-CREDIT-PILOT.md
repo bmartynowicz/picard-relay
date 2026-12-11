@@ -11,7 +11,7 @@ one synthetic brief.
 In the OpenAI Platform organization receiving the subscription benefit, check
 the remaining promotional credit and its expiration. Use a dedicated API
 project in that organization and a restricted project key with Responses write
-access. Confirm GPT-5 mini is allowed and that the project has an enforced
+access. Confirm GPT-6 Luna is allowed and that the project has an enforced
 spending limit appropriate for the pilot. Check the organization's auto-reload
 and other callers before activation.
 
@@ -30,7 +30,7 @@ OpenAI spend enforcement can lag.
 
 ## Configure the pilot
 
-Set `BRIDGE_PROVIDER=openai`, `BRIDGE_ASSISTANT_ID=openai:gpt-5-mini-2025-08-07`
+Set `BRIDGE_PROVIDER=openai`, `BRIDGE_ASSISTANT_ID=openai:gpt-6-luna`
 and `OPENAI_PILOT_ENABLED=true`. Enable the regular owner console, admission,
 workspace and reusable approval ledger (`BRIDGE_ADMISSION_REUSABLE_BOARD_ENABLED=true`).
 Leave signed bridge admission, measurement runs, the public trial and badge
@@ -43,7 +43,7 @@ interest disabled on this instance.
 | `OPENAI_PILOT_MARKER_DIRECTORY` | Absolute private directory with mode 0700, owned by the relay service account. |
 
 The enrollment JSON contains `v` (1), `provider` (`openai`), `model`
-(`gpt-5-mini-2025-08-07`), `owner`, the exact `organizationId` and `projectId`,
+(`gpt-6-luna`), `owner`, the exact `organizationId` and `projectId`,
 `keySha256` (SHA-256 of the trimmed key), `accountPlan` (`Promotional credits`),
 `noPaidFallback` (true), `verifiedAt`, `enrolledAt`, `creditExpiresAt`,
 `creditBalanceMicros`, `budgetMicros`, and `evidenceRef`. Use epoch milliseconds
@@ -58,7 +58,10 @@ for the file shapes and configuration digest. Preserve the workspace database
 and marker directory when refreshing evidence or rotating credentials. A changed
 enrollment needs a matching catalogue and baseline, and queued work needs
 approval under the new enrollment. Reconcile any uncertain outcome or billing
-stop before re-enabling inference.
+stop before re-enabling inference. During a model change, let previously
+approved work reach a terminal state and preserve its ledger and reservations.
+The owner can still open completed and blocked GPT-5 mini requests with their
+original model and usage. New approvals are bound to GPT-6 Luna.
 
 ## Verify one request
 

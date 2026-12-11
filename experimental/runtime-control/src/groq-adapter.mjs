@@ -56,7 +56,7 @@ export function createOpenaiAdapter({apiKey,gate,fetchImpl,now,timeoutMs,hasBudg
     headers:{Authorization:`Bearer ${apiKey}`,'Content-Type':'application/json',
      'OpenAI-Organization':e.organizationId,'OpenAI-Project':e.projectId},
     body:JSON.stringify({model:OPENAI_MODEL,input:text,instructions,max_output_tokens:maxOutputTokens,
-     reasoning:{effort:'minimal'},service_tier:'default',store:false,stream:false,tools:[]}),
+     reasoning:{effort:'none'},service_tier:'default',store:false,stream:false,tools:[]}),
    });
    await input.onDiagnostic?.({phase:'http',code:'response_headers',httpStatus:response.status});
    if(response.status===429){
