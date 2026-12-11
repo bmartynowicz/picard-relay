@@ -9,12 +9,15 @@ const html=admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEn
 test('the complete workspace fits the production console document limit',()=>{
  assert.doesNotThrow(()=>createConsoleHandler({enabled:true,html}));
  assert.doesNotThrow(()=>createConsoleHandler({enabled:true,html:admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true,publicTestEnabled:true})}));
+ assert.doesNotThrow(()=>createConsoleHandler({enabled:true,html:admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true,publicTestEnabled:true,openaiCompanionEnabled:true})}));
 });
 const flush=()=>new Promise(r=>setImmediate(r));
-async function harness(t,{configTransform=value=>value,approvalTransform=value=>value,resultTransform=value=>value,beforeBoot=async()=>{},initialHash='#requests',configDelayMs=0,storage}={}){
+async function harness(t,{configTransform=value=>value,approvalTransform=value=>value,resultTransform=value=>value,beforeBoot=async()=>{},initialHash='#requests',configDelayMs=0,storage,companion=false}={}){
+ const documentHtml=companion?admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true,openaiCompanionEnabled:true}):html;
+ const documentScript=companion?documentHtml.match(/<script>\n([\s\S]*?)<\/script>/)[1]:script;
  const f=await workspaceFixture({realMarkers:false});t.after(()=>f.close());const created=[],downloads=[],urls=new Map(),listeners={},windowListeners={},mediaListeners={},timers=new Map();let timerId=0,signedIn=true,failReads=false,holdRead=null,heldResultResponse=null;
  const element=(tag='div')=>{const n={tag,children:[],attrs:{},offsetWidth:100,removeAttribute(k){delete this.attrs[k]},hasAttribute(k){return k in this.attrs},style:{setProperty(){},getPropertyValue(){return ''}},getBoundingClientRect(){return {left:0,top:0,width:1200,height:100,bottom:100};},dataset:{},listeners:{},value:'',hidden:true,disabled:false,_text:'',get textContent(){return this._text+this.children.map(x=>x.textContent).join('');},set textContent(v){this._text=String(v);this.children=[];},classList:{toggle(){}},setAttribute(k,v){this.attrs[k]=String(v);},addEventListener(k,fn){this.listeners[k]=fn;},append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this._text='';this.children=nodes;},focus(){},remove(){},click(){if(this.tag==='a')downloads.push({name:this.download,url:this.href});else return this.listeners.click?.();},animate(){return {cancel(){}};}};created.push(n);return n;};
- const els=new Map([...html.matchAll(/id="([^"]+)"/g)].map(([,id])=>[id,element()]));
+ const els=new Map([...documentHtml.matchAll(/id="([^"]+)"/g)].map(([,id])=>[id,element()]));
  els.get('request-purpose').value='sanitized-source-proposal';els.get('request-template').value='custom';els.get('jobs-filter').value='all';
  const deck=element(),shell=element(),sidebar=element(),arc=element();for(const el of [deck,shell,sidebar,arc]){el.style={setProperty(){},getPropertyValue(){return ''}};el.getBoundingClientRect=()=>({left:0,top:0,width:1200,height:100,bottom:100});}deck.querySelector=()=>arc;deck.querySelectorAll=()=>[];deck.contains=()=>false;arc.getClientRects=()=>[];
  const document={querySelector:selector=>({'.cockpit-dash':deck,'.folding-shell':shell,'.sidebar':sidebar}[selector]),documentElement:{clientWidth:1200,clientHeight:800},visibilityState:'visible',body:element('body'),getElementById:id=>{assert(els.has(id),'missing '+id);return els.get(id);},createElement:element,addEventListener:(k,fn)=>{(listeners[k]??=[]).push(fn);}};
@@ -22,7 +25,8 @@ async function harness(t,{configTransform=value=>value,approvalTransform=value=>
  const response=(status,body)=>({ok:status>=200&&status<300,status,json:async()=>body});
  const calls=[];
  const fetch=async(url,options)=>{
-  calls.push({url,method:options.method});assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');
+  const provider=options.headers?.['X-Picard-Workspace'];
+  calls.push({url,method:options.method,...(provider?{provider}:{})});assert.equal(options.cache,'no-store');assert.equal(options.redirect,'error');
   if(url==='/workspace/config'&&configDelayMs)await new Promise(resolve=>setTimeout(resolve,configDelayMs));
   if(url==='/auth/state')return response(200,{enrolled:true});
   if(url==='/auth/logout'){signedIn=false;return response(200,{ok:true});}
@@ -31,11 +35,11 @@ async function harness(t,{configTransform=value=>value,approvalTransform=value=>
   if(url.startsWith('/workspace/requests/')&&holdRead)await holdRead;
   if(options.signal?.aborted)throw Error('aborted');
   if(failReads&&options.method==='GET'&&url.startsWith('/workspace/requests/'))throw Error('synthetic_read_failure');
-  const r=await f.request(url,{method:options.method,body:options.body===undefined?undefined:JSON.parse(options.body)});if(options.method==='GET'&&url.startsWith('/workspace/requests/')&&heldResultResponse){const held=heldResultResponse;heldResultResponse=null;held.captured();await held.gate;}return response(r.status,url==='/workspace/config'?configTransform(r.body):url==='/workspace/approvals'?approvalTransform(r.body):url.startsWith('/workspace/requests/')?resultTransform(r.body):r.body);
+  const r=await f.request(url,{method:options.method,body:options.body===undefined?undefined:JSON.parse(options.body)});if(options.method==='GET'&&url.startsWith('/workspace/requests/')&&heldResultResponse){const held=heldResultResponse;heldResultResponse=null;held.captured();await held.gate;}return response(r.status,url==='/workspace/config'?configTransform(provider==='openai'?{...r.body,provider:'OpenAI',model:'gpt-6-luna'}:r.body):url==='/workspace/approvals'?approvalTransform(r.body):url.startsWith('/workspace/requests/')?resultTransform(r.body):r.body);
  };
  const context=vm.createContext({ResizeObserver:class{observe(){}},getComputedStyle:()=>({getPropertyValue:()=>''}),document,window,localStorage:storage,TextEncoder,AbortController,Date,queueMicrotask,crypto:{randomUUID},Blob,URL:{createObjectURL:b=>{const id='blob:'+randomUUID();urls.set(id,b);return id;},revokeObjectURL:id=>urls.delete(id)},navigator:{clipboard:{writeText:async text=>{context.copied=text;}}},setTimeout:fn=>{timers.set(++timerId,fn);return timerId;},clearTimeout:id=>timers.delete(id),fetch});
  await beforeBoot(f);
- vm.runInContext(script.replace('motion();void boot();','globalThis.workspaceTest={get configFlight(){return workConfigFlight;},get draft(){return workDraft;},get result(){return workResult;},get ref(){return workRef;},get poll(){return workTimer;},loadWorkspace,readWorkspaceRequest,newWorkspaceRequest};motion();globalThis.workspaceBoot=boot();'),context);
+ vm.runInContext(documentScript.replace('motion();void boot();','globalThis.workspaceTest={get configFlight(){return workConfigFlight;},get draft(){return workDraft;},get result(){return workResult;},get ref(){return workRef;},get poll(){return workTimer;},loadWorkspace,readWorkspaceRequest,newWorkspaceRequest};motion();globalThis.workspaceBoot=boot();'),context);
  // Await actual bootstrap/configuration work, not an arbitrary count of event-loop ticks.
  await context.workspaceBoot;await context.workspaceTest.configFlight;await flush();
  return {f,context,els,created,downloads,urls,calls,timers,pref,document,listeners,mediaListeners,windowListeners,get:id=>els.get(id),click:async id=>await els.get(id).listeners.click({currentTarget:els.get(id)}),submit:async()=>await els.get('request-form').listeners.submit({preventDefault(){}}),async brief(){els.get('request-title').value='Browser fixture task';els.get('request-text').value='Propose a useful status helper.';await this.submit();},setFailReads:v=>failReads=v,setHoldRead:p=>holdRead=p,loseAuth(){signedIn=false;},deferResultResponse(){let captured,release;const ready=new Promise(r=>captured=r),gate=new Promise(r=>release=r);heldResultResponse={captured,gate};return {ready,release};}};
@@ -83,6 +87,34 @@ test('unavailable quality metadata leaves the saved answer and owner review usab
  const db=new DatabaseSync(h.f.dbPath);db.prepare("UPDATE relay_nonces SET expires=1 WHERE nonce GLOB '*:grade:*'").run();db.close();await h.click('request-check');
  assert.equal(h.get('request-original').textContent,h.f.output);assert.equal(h.get('request-grade-summary').textContent,'Unavailable');assert.equal(h.get('request-grade-save').disabled,true);assert.equal(h.get('request-accept').disabled,false);assert.equal(h.f.calls,1);
 });
+test('choosing OpenAI preserves a brief, scopes the request and restores the saved route',async t=>{
+ const h=await harness(t,{companion:true});
+ const picker=h.get('request-provider-choice');
+ assert.equal(picker.value,'groq');
+ h.get('request-title').value='Existing brief';h.get('request-text').value='Write a synthetic explanation.';
+ picker.value='openai';picker.listeners.change();await h.context.workspaceTest.configFlight;await flush();
+ assert.equal(h.context.window.location.hash,'#requests/openai');
+ assert.equal(h.get('request-title').value,'Existing brief');
+ assert.match(h.get('request-provider').textContent,/OpenAI · gpt-6-luna · Ready/);
+ const history=h.get('openai-history');assert.equal(history.hidden,false);history.open=true;await history.listeners.toggle();
+ assert.equal(h.calls.filter(c=>c.url==='/workspace/history').at(-1).provider,'openai');
+ assert.match(h.get('openai-history-list').textContent,/No saved OpenAI requests/);
+ await h.submit();
+ const ref=h.context.workspaceTest.draft.payload.eventId;
+ assert.equal(h.context.window.location.hash,'#requests/openai/'+ref);
+ assert.equal(h.calls.find(c=>c.url==='/workspace/drafts').provider,'openai');
+ await h.click('request-approve');
+ assert.match(h.get('request-notice').textContent,/draft belongs to a different provider/);
+ assert.equal(h.calls.some(c=>c.url==='/workspace/approvals'),false);
+ picker.value='groq';picker.listeners.change();await h.context.workspaceTest.configFlight;await flush();
+ assert.equal(h.context.window.location.hash,'#requests');
+ h.context.window.location.hash='#requests/openai/'+ref;h.windowListeners.hashchange();
+ await h.context.workspaceTest.configFlight;await flush();
+ assert.equal(picker.value,'openai');
+ assert.equal(h.calls.filter(c=>c.url==='/workspace/requests/'+ref).at(-1).provider,'openai');
+ assert.equal(h.f.calls,0);
+});
+
 test('commissioning requires every verified setup check and clears on sign-out without a provider call',async t=>{
  const h=await harness(t);assert.equal(h.get('commissioning').dataset.earned,'true');assert.equal(h.get('commission-title').textContent,'Ensign');assert.equal(h.get('training-progress').value,1);assert.equal(h.get('request-advanced').hidden,true);assert.equal(h.get('request-template-code').disabled,true);assert.equal(h.f.calls,0);
  assert.equal(h.calls.filter(c=>c.url==='/workspace/config').length,1);
