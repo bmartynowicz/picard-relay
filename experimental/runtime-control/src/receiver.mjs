@@ -1,4 +1,4 @@
-import {CLOUDFLARE_ASSISTANT_ID} from './admission-enrollment.mjs';
+import {supportedAdmissionAssistant} from './admission-enrollment.mjs';
 import {verifyRequest,signedResponse,ProtocolError,validateWork,digest} from './protocol.mjs';
 import {decodeInvocationError} from './adapters.mjs';
 function resultError(value){const {code}=decodeInvocationError(value);return code==='invocation_in_progress'?{}:{code};}
@@ -32,7 +32,7 @@ export function createReceiver({store,config,assistantAdapter,canAccept=()=>true
   try{
    const checked=await verifyRequest(request,config,(n,e)=>store.consumeNonce(n,e));nonce=checked.nonce;const p=checked.payload;
    if(!p||p.v!==1||p.ownerId!==config.ownerId)throw Object.assign(Error('owner_scope_denied'),{code:'owner_scope_denied'});
-   const pilot=config.assistantId.startsWith('groq:')||config.assistantId===CLOUDFLARE_ASSISTANT_ID;
+   const pilot=config.assistantId.startsWith('groq:')||supportedAdmissionAssistant(config.assistantId);
    const requestedTask=p.action==='exchange'?p.payload?.taskId:p.taskId;
    const reusableAllowed=config.admissionReusableBoardEnabled===true&&assistantAdapter.reusableBoardEnabled===true&&typeof assistantAdapter.permitsBoardTask==='function'&&assistantAdapter.permitsBoardTask({ownerId:p.ownerId,taskId:requestedTask,action:p.action})===true;
    if(pilot&&(!config.allowedTaskId||(p.action!=='health'&&requestedTask!==config.allowedTaskId&&!reusableAllowed)))throw Object.assign(Error('owner_scope_denied'),{code:'owner_scope_denied'});

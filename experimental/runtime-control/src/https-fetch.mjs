@@ -3,17 +3,17 @@ import https from 'node:https';
 import http from 'node:http';
 import {Readable} from 'node:stream';
 import {TransportObservationError} from './adapters.mjs';
-import {validCloudflareAccountId} from './admission-enrollment.mjs';
+import {OPENAI_RESPONSES_ENDPOINT,validCloudflareAccountId} from './admission-enrollment.mjs';
 const ENDPOINT='https://api.groq.com/openai/v1/chat/completions';
-function requestOnce(url,options,transport,fixtureCa){
+function requestOnce(url,options,transport,fixtureCa,maxBodyBytes=20000){
  return new Promise((resolve,reject)=>{
-  if(options?.method!=='POST'||options.redirect!=='error'||typeof options.body!=='string'||Buffer.byteLength(options.body)>20000){reject(new TransportObservationError('transport_scope_rejected'));return;}
+  if(options?.method!=='POST'||options.redirect!=='error'||typeof options.body!=='string'||Buffer.byteLength(options.body)>maxBodyBytes){reject(new TransportObservationError('transport_scope_rejected'));return;}
   const signal=AbortSignal.any([AbortSignal.timeout(30000),...(options.signal?[options.signal]:[])]);
   if(signal.aborted){reject(new Error('transport_aborted'));return;}
   const req=transport.request(url,{method:'POST',headers:options.headers,signal,agent:false,rejectUnauthorized:true,...(fixtureCa?{ca:fixtureCa}:{}),maxHeaderSize:16384},res=>{
    if(res.statusCode>=300&&res.statusCode<400){res.destroy();reject(new TransportObservationError('transport_redirect_rejected',res.statusCode));return;}
    // Readable.toWeb provides getReader()/cancel(); no Response or native fetch needed.
-   resolve({ok:res.statusCode>=200&&res.statusCode<300,status:res.statusCode,body:Readable.toWeb(res)});
+   resolve({ok:res.statusCode>=200&&res.statusCode<300,status:res.statusCode,body:Readable.toWeb(res),requestId:res.headers['x-request-id']});
   });
   req.once('error',reject);
   req.setTimeout(30000,()=>req.destroy(new TransportObservationError('transport_timeout')));
@@ -23,6 +23,11 @@ function requestOnce(url,options,transport,fixtureCa){
 export function groqHttpsFetch(url,options){
  if(typeof url!=='string'||url!==ENDPOINT)return Promise.reject(new TransportObservationError('transport_endpoint_rejected'));
  return requestOnce(new URL(ENDPOINT),options,https);
+}
+
+export function openaiHttpsFetch(url,options){
+ if(url!==OPENAI_RESPONSES_ENDPOINT)return Promise.reject(new TransportObservationError('transport_endpoint_rejected'));
+ return requestOnce(new URL(OPENAI_RESPONSES_ENDPOINT),options,https,undefined,26000);
 }
 
 const CLOUDFLARE_API='https://api.cloudflare.com/client/v4';
@@ -38,7 +43,7 @@ export function cloudflareInferenceEndpoint(accountId){
 }
 export const validCloudflareToken=token=>typeof token==='string'&&/^[A-Za-z0-9_-]{20,512}$/.test(token);
 
-async function readSmallJson(response,maxBytes){
+export async function readSmallJson(response,maxBytes){
  const chunks=[];
  let bytes=0;
  for await(const chunk of response.body){

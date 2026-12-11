@@ -7,7 +7,7 @@ import {AdmissionError,admissionHash,stop,PUBLIC_TEST_REQUEST,PUBLIC_TEST_CONTEX
 import {isIP} from 'node:net';
 import {recentJobReason} from './relay-store.mjs';
 import {sanitizeProviderUsage} from './adapters.mjs';
-import {CLOUDFLARE_ASSISTANT_ID,CLOUDFLARE_MODEL,validCostEnrollmentMetadata} from './admission-enrollment.mjs';
+import {CLOUDFLARE_ASSISTANT_ID,CLOUDFLARE_MODEL,OPENAI_ASSISTANT_ID,OPENAI_MODEL,validCostEnrollmentMetadata} from './admission-enrollment.mjs';
 
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===[...keys].sort().join(',');
 const headers={'Cache-Control':'no-store, private','Pragma':'no-cache','Content-Type':'application/json; charset=utf-8','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cross-Origin-Resource-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; frame-ancestors 'none'"};
@@ -171,6 +171,7 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
  const ready=()=>{const a=currentAvailability();return a?.acceptingRequests===true&&(a.pendingUncertainty===false||a.isolatedFailures===true)&&a.costContradiction===false;};
  const policy=()=>readBoundAdmissionPolicy(loadPolicy,binding);
  const usesCloudflare=binding.assistantId===CLOUDFLARE_ASSISTANT_ID;
+ const usesOpenai=binding.assistantId===OPENAI_ASSISTANT_ID;
  let earnedCache=null;
  async function earnedProgress(){
   const version=store.workspaceProgressVersion();
@@ -250,7 +251,7 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
      if(training.hasReviewedResult&&!training.hasSavedResult)training=null;
     }catch{/* An unverifiable milestone never blocks status or result recovery. */}
     try{progress=await earnedProgress();}catch{/* Unknown credit never blocks saved results. */}
-    return reply(200,{v:1,enabled:true,observedAt:new Date(now()).toISOString(),ready:enrolled&&ready(),blockingCode:enrolled?availability?.code??'configuration_unavailable':'configuration_unavailable',provider:usesCloudflare?'Cloudflare Workers AI':'Groq',model:usesCloudflare?CLOUDFLARE_MODEL:'openai/gpt-oss-20b',
+    return reply(200,{v:1,enabled:true,observedAt:new Date(now()).toISOString(),ready:enrolled&&ready(),blockingCode:enrolled?availability?.code??'configuration_unavailable':'configuration_unavailable',provider:usesOpenai?'OpenAI':usesCloudflare?'Cloudflare Workers AI':'Groq',model:usesOpenai?OPENAI_MODEL:usesCloudflare?CLOUDFLARE_MODEL:'openai/gpt-oss-20b',
      ...(readProviderQuota?{providerQuota:readProviderQuota()}:{}),limits:{maxCalls:1,maxOutputTokens:4096,maxRequestCharacters:4000,maxContextCharacters:4000,maxTitleCharacters:200,maxCombinedInputBytes:12000,requestLifetimeMs:900000,approvalLifetimeMs:60000,activeJobs:8,attemptsPerMinute:10,tools:false,retries:0,paidFallback:false},training,progress,usage:{jobs,measuredTokens:null,billedUsd:null,liveBillingVerified:false},setup:{ownerAuthentication:true,durableStorage:true,providerEnrollment:enrolled,backupStatus:'operator_managed'}});
    }
    store.recordAttempt(scope);

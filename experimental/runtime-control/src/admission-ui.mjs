@@ -1,9 +1,9 @@
 // Compose the owner workspace only when server-side admission is enabled.
 // No external library, resource, credential, HTML interpolation of private data.
-export function admissionConsoleHtml(base,{activationEnabled=false,workspaceEnabled=false,publicTestEnabled=false,cloudflareEnabled=false}={}){
+export function admissionConsoleHtml(base,{activationEnabled=false,workspaceEnabled=false,publicTestEnabled=false,cloudflareEnabled=false,openaiEnabled=false}={}){
  if(activationEnabled!==true)return base;
  if(publicTestEnabled===true){if(base.split('<h2>Updater</h2>').length!==2)throw Error('admission_document_invalid');base=base.replace('<h2>Updater</h2>','<h2>Public trial</h2><p><a href="/public-test/manage">Manage test allowance →</a></p><h2>Updater</h2>');}
- if(workspaceEnabled===true)return workspaceConsoleHtml(base,{cloudflareEnabled});
+ if(workspaceEnabled===true)return workspaceConsoleHtml(base,{cloudflareEnabled,openaiEnabled});
  const replace=(old,value)=>{if(base.split(old).length!==2)throw Error('admission_document_invalid');base=base.replace(old,value);};
  replace('<button id="nav-groq"','<button id="nav-requests" type="button" aria-controls="view-requests"><span class="nav-index" aria-hidden="true">03</span>Requests</button><button id="nav-groq"');
  replace('03</span>Groq','04</span>Groq');replace('04</span>System','05</span>System');
@@ -33,7 +33,7 @@ export function admissionConsoleHtml(base,{activationEnabled=false,workspaceEnab
 
 // Bind the review to one immutable proposal, never to a task title or future call.
 
-export function workspaceConsoleHtml(base,{cloudflareEnabled=false}={}){
+export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled=false}={}){
  const replace=(from,to)=>{if(base.split(from).length!==2)throw Error('workspace_document_invalid');base=base.replace(from,to);};
  replace('<button id="nav-groq"','<button id="nav-requests" type="button" aria-controls="view-requests"><span class="nav-index" aria-hidden="true">03</span>Requests</button><button id="nav-groq"');
  replace('03</span>Groq','04</span>Groq');replace('04</span>System','05</span>System');
@@ -68,6 +68,17 @@ export function workspaceConsoleHtml(base,{cloudflareEnabled=false}={}){
   replace("render(project(data));renderCodexSavings(data.codexUsage);","render(project(data));$('provider-quota').textContent=quotaText(data.providerQuota);renderCodexSavings(data.codexUsage);");
   replace('function clearPrivate(){','function clearPrivate(){\n $(\'provider-quota\').textContent=\'Free allowance estimate unavailable.\';');
   base=base.replaceAll('Groq · openai/gpt-oss-20b<br>One call','Cloudflare Workers AI · GPT-OSS 120B<br>One call').replaceAll('to send to Groq','to send to Cloudflare').replaceAll('does not call Groq','does not run the model').replaceAll('share with Groq','share with Cloudflare');
+ }
+ if(openaiEnabled){
+  replace('04</span>Groq</button>','04</span>OpenAI</button>');
+  replace('tabindex="-1">Groq</h1>','tabindex="-1">OpenAI</h1>');
+  replace('<dt>Groq availability</dt>','<dt>OpenAI availability</dt>');
+  replace('<dd>Groq · openai/gpt-oss-20b</dd>','<dd>OpenAI · GPT-5 mini</dd>');
+  base=base.replaceAll('Groq · openai/gpt-oss-20b<br>One call','OpenAI · GPT-5 mini<br>One call')
+   .replaceAll('to send to Groq','to send to OpenAI').replaceAll('does not call Groq','does not call OpenAI')
+   .replaceAll('share with Groq','share with OpenAI')
+   .replaceAll('Free-only enrollment','Promotional credit pilot')
+   .replaceAll('Free-plan enrollment; live billing and quota are unknown.','Promotional credit pilot. Balance is checked by the operator.');
  }
  return base;
 }
@@ -239,7 +250,7 @@ function quotaText(q){
 }
 async function fetchWorkConfig(){
  const generation=workGeneration;
- try{const c=await workRequest('/workspace/config');if(c?.v!==1||c.enabled!==true||typeof c.ready!=='boolean'||!((c.provider==='Groq'&&c.model==='openai/gpt-oss-20b')||(c.provider==='Cloudflare Workers AI'&&c.model==='@cf/openai/gpt-oss-120b'))||c.limits?.maxCalls!==1||c.limits.maxOutputTokens!==4096||!Number.isFinite(Date.parse(c.observedAt)))throw Error('config');workConfig=c;rememberProgress(c);renderTraining();
+ try{const c=await workRequest('/workspace/config');if(c?.v!==1||c.enabled!==true||typeof c.ready!=='boolean'||!((c.provider==='Groq'&&c.model==='openai/gpt-oss-20b')||(c.provider==='Cloudflare Workers AI'&&c.model==='@cf/openai/gpt-oss-120b')||(c.provider==='OpenAI'&&c.model==='gpt-5-mini-2025-08-07'))||c.limits?.maxCalls!==1||c.limits.maxOutputTokens!==4096||!Number.isFinite(Date.parse(c.observedAt)))throw Error('config');workConfig=c;rememberProgress(c);renderTraining();
   $('request-provider').textContent=c.provider+' · '+c.model+' · '+(c.ready?'Ready':availabilityReasons[c.blockingCode]||'Unavailable for new work');
   const root=$('request-setup-list');root.replaceChildren();for(const [label,ok]of [['Owner sign-in',c.setup?.ownerAuthentication],['Durable job storage',c.setup?.durableStorage],['Provider enrollment',c.setup?.providerEnrollment]]){const li=document.createElement('li');li.textContent=label+': '+(ok===true?'ready':'needs attention');root.append(li);}const li=document.createElement('li');li.textContent='Backups: managed by your host operator';root.append(li);
  }catch(e){if(generation!==workGeneration)throw e;workConfig=null;renderTraining();$('request-provider').textContent='Current provider availability unknown.';throw e;}finally{if(generation===workGeneration)workButtons();}
@@ -257,8 +268,12 @@ function renderWorkspaceDraft(d){
  $('request-cost').hidden=false;
  const expired=d.approval.expiresAt<=Date.now();workShowSheet();workSteps('review');$('request-sheet-title').textContent=d.payload.context.title;$('request-state').textContent=expired?'Draft expired':'Ready for your approval';$('request-next').textContent=expired?'Edit the brief to prepare a new request. This draft cannot run.':'Check the exact text and limits. Approval queues this request once.';
  $('request-exact-text').textContent=d.payload.request.text;$('request-exact-context').textContent=d.payload.context.latestFinding;$('request-exact-context-wrap').hidden=!d.payload.context.latestFinding;$('request-result').hidden=true;$('request-approve').hidden=expired;$('request-edit').hidden=false;
- $('request-observed').textContent='Approval expires '+formatTime(d.approval.expiresAt);const root=$('request-limits');root.replaceChildren();for(const [k,v]of [['Provider',d.payload.assistantId==='cloudflare:@cf/openai/gpt-oss-120b'?'Cloudflare Workers AI · GPT-OSS 120B':'Groq · openai/gpt-oss-20b'],['Calls','1'],['Output ceiling','4,096 tokens'],['Execution','Text proposal only']])workPair(root,k,v);
- $('request-cost').textContent=d.payload.assistantId==='cloudflare:@cf/openai/gpt-oss-120b'
+ const isOpenai=d.payload.assistantId==='openai:gpt-5-mini-2025-08-07',isCloudflare=d.payload.assistantId==='cloudflare:@cf/openai/gpt-oss-120b';
+ const provider=isOpenai?'OpenAI · GPT-5 mini':isCloudflare?'Cloudflare Workers AI · GPT-OSS 120B':'Groq · openai/gpt-oss-20b';
+ $('request-observed').textContent='Approval expires '+formatTime(d.approval.expiresAt);const root=$('request-limits');root.replaceChildren();for(const [k,v]of [['Provider',provider],['Calls','1'],['Output ceiling','4,096 tokens'],['Execution','Text proposal only']])workPair(root,k,v);
+ $('request-cost').textContent=isOpenai
+  ?'Promotional credit pilot. One approved call with a $0.025 reservation. No tools, automatic retries or fallback.'
+  :isCloudflare
   ?quotaText(workConfig?.providerQuota)+' One approved call. No paid fallback.'
   :'Retained Free-plan enrollment. Live billing and remaining quota are unknown. No tools, automatic retries, model substitution or paid fallback.';
  const meta=$('request-provenance');meta.replaceChildren();for(const [k,v]of [['Request',d.payload.eventId],['Task reference',d.payload.taskId],['Input SHA-256',d.approval.inputSha256],['Draft SHA-256',d.draftSha256],['Created',formatTime(d.approval.issuedAt)]])workPair(meta,k,v);workButtons();if(workHandoff)renderWorkHandoff();
@@ -283,6 +298,7 @@ function renderWorkspaceResult(v){
   :'Usage tokens and billed cost were not recorded. The configured ceiling is not measured usage.';
  $('request-cost').textContent=usageText+' No automatic retry or paid fallback.';
  const meta=$('request-provenance');meta.replaceChildren();for(const [k,val]of [['Request',v.ref],['Task reference',v.request.taskId],['Input SHA-256',v.provenance.inputSha256],['Payload SHA-256',v.provenance.payloadSha256],['Approved',formatTime(v.provenance.approvedAt)],['Expiry',formatTime(v.provenance.expiresAt)],['Result SHA-256',v.result?.sha256??'No saved result'],['Usage and cost',usageText+' No automatic retry or paid fallback.']])workPair(meta,k,val);
+ if(providerUsage?.provider==='openai'&&typeof providerUsage.requestId==='string'&&/^req_[A-Za-z0-9_-]{1,128}$/.test(providerUsage.requestId))workPair(meta,'OpenAI request ID',providerUsage.requestId);
  $('request-result').hidden=!v.resultAvailable;
  if(v.resultAvailable){$('request-original').textContent=v.result.body;renderWorkspaceText(v.result.body);$('request-correction').hidden=!(v.ref===workspaceCorrection.ref&&v.provenance.inputSha256===workspaceCorrection.inputSha256&&v.result.body===workspaceCorrection.body);renderWorkspaceReview(v.review);renderWorkspaceGrade(v.grade);}else{$('request-output').replaceChildren();$('request-original').textContent='';$('request-correction').hidden=true;}
  workButtons();

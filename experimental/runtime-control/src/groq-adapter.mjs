@@ -1,7 +1,8 @@
 // Bounded Groq candidate. No SDK retries, fallback, tools, or identity substitution.
 import {createHash} from 'node:crypto';
 import {canonical} from './protocol.mjs';
-import {CLOUDFLARE_ASSISTANT_ID,CLOUDFLARE_INSTRUCTIONS,CLOUDFLARE_MODEL,groqReviewProfile,validCloudflareEnrollment,validCostEnrollmentMetadata} from './admission-enrollment.mjs';
+import {CLOUDFLARE_ASSISTANT_ID,CLOUDFLARE_INSTRUCTIONS,CLOUDFLARE_MODEL,OPENAI_ASSISTANT_ID,OPENAI_MODEL,OPENAI_RESPONSES_ENDPOINT,groqReviewProfile,openaiCreditEvidenceCurrent,validCloudflareEnrollment,validCostEnrollmentMetadata,validOpenaiEnrollment} from './admission-enrollment.mjs';
+import {readSmallJson} from './https-fetch.mjs';
 import {AdapterBlockedError,InvocationIncompleteError,TransportObservationError,sanitizeInvocationDiagnostic,withInvocationDiagnostic,invocationDiagnostic,sanitizeProviderUsage} from './adapters.mjs';
 export const GROQ_MODEL='openai/gpt-oss-20b';
 export const GROQ_ID='groq:openai/gpt-oss-20b';
@@ -15,8 +16,85 @@ export function costEnrollmentDigest(enrollment){return createHash('sha256').upd
 export function retainedCostScopeConfigured(gate,apiKey,{model=GROQ_MODEL,alternateModelsEnabled=false,cloudflare=null}={}){
  try{
   const e=gate?.costEnrollment;
-  return gate?.v===3&&(cloudflare?validCloudflareEnrollment(e)&&e.accountId===cloudflare.accountId:validCostEnrollmentMetadata(e,{alternateModelsEnabled}))&&e.model===model&&e.owner===gate.owner&&typeof apiKey==='string'&&e.keySha256===createHash('sha256').update(apiKey).digest('hex')&&timestamp(gate.requestIssuedAt)&&timestamp(gate.requestExpiresAt)&&e.enrolledAt<=gate.requestIssuedAt&&gate.requestExpiresAt>gate.requestIssuedAt&&gate.requestExpiresAt-gate.requestIssuedAt<=3600000&&/^[a-f0-9]{64}$/.test(gate.enrollmentId??'')&&gate.enrollmentId===costEnrollmentDigest(e);
+  const validEnrollment=gate?.provider==='openai'?validOpenaiEnrollment(e):
+   cloudflare?validCloudflareEnrollment(e)&&e.accountId===cloudflare.accountId:validCostEnrollmentMetadata(e,{alternateModelsEnabled});
+  return gate?.v===3&&validEnrollment&&e.model===model&&e.owner===gate.owner&&typeof apiKey==='string'&&e.keySha256===createHash('sha256').update(apiKey).digest('hex')&&timestamp(gate.requestIssuedAt)&&timestamp(gate.requestExpiresAt)&&e.enrolledAt<=gate.requestIssuedAt&&gate.requestExpiresAt>gate.requestIssuedAt&&gate.requestExpiresAt-gate.requestIssuedAt<=3600000&&/^[a-f0-9]{64}$/.test(gate.enrollmentId??'')&&gate.enrollmentId===costEnrollmentDigest(e);
  }catch{return false;}
+}
+
+const OPENAI_CREDIT_ERRORS=new Set([
+ 'credit_balance_exhausted','organization_spend_limit_exceeded','project_spend_limit_exceeded',
+ 'api_key_spend_limit_exceeded','organization_usage_limit_exceeded','insufficient_quota',
+]);
+
+// The signed runtime already packages this provider module. Responses use a
+// separate wire contract while sharing the existing durable dispatch boundary.
+export function createOpenaiAdapter({apiKey,gate,fetchImpl,now,timeoutMs,hasBudget}){
+ const e=gate.costEnrollment;
+ let consumed=false;
+ const authorized=at=>gate.provider==='openai'&&gate.model===OPENAI_MODEL
+  &&retainedCostScopeConfigured(gate,apiKey,{model:OPENAI_MODEL})&&openaiCreditEvidenceCurrent(e,at,timeoutMs)
+  &&at>=gate.requestIssuedAt&&at<gate.requestExpiresAt;
+ return {assistantId:OPENAI_ASSISTANT_ID,get ready(){return !consumed&&authorized(now());},
+  async answer(input){
+   if(consumed||!authorized(now())||!hasBudget())throw block('openai_credit_unavailable');
+   if(input.signal?.aborted)throw block('groq_cancelled_before_send');
+   if(['owner','task','requestId'].some(key=>input[key]!==gate[key])||input.invocationId!==gate.requestId
+     ||inputDigest(input)!==gate.inputSha256)throw block('groq_scope_mismatch');
+   const maxOutputTokens=gate.maxCompletionTokens??512;
+   const text=JSON.stringify({request:input.requestText,context:input.context?.taskContext??null});
+   if(Buffer.byteLength(text)>12000)throw block('groq_input_too_large');
+   const instructions=CLOUDFLARE_INSTRUCTIONS[maxOutputTokens===4096?'full':'short'];
+   const deadline=AbortSignal.timeout(timeoutMs),signal=AbortSignal.any([deadline,...(input.signal?[input.signal]:[])]);
+   consumed=true;
+   await input.onDiagnostic?.({phase:'network',code:'transport_call_pending'});
+   // Do not send if the verified credit window elapsed while persisting diagnostics.
+   if(!authorized(now())||!hasBudget())throw block('openai_credit_unavailable');
+   if(signal.aborted)throw block('groq_cancelled_before_send');
+   const response=await fetchImpl(OPENAI_RESPONSES_ENDPOINT,{
+    method:'POST',redirect:'error',signal,
+    headers:{Authorization:`Bearer ${apiKey}`,'Content-Type':'application/json',
+     'OpenAI-Organization':e.organizationId,'OpenAI-Project':e.projectId},
+    body:JSON.stringify({model:OPENAI_MODEL,input:text,instructions,max_output_tokens:maxOutputTokens,
+     reasoning:{effort:'minimal'},service_tier:'default',store:false,stream:false,tools:[]}),
+   });
+   await input.onDiagnostic?.({phase:'http',code:'response_headers',httpStatus:response.status});
+   if(response.status===429){
+    const detail=await readSmallJson(response,16384);
+    if(OPENAI_CREDIT_ERRORS.has(detail?.error?.code)||detail?.error?.type==='insufficient_quota')throw block('openai_credit_unavailable');
+    if(['rate_limit_exceeded','slow_down'].includes(detail?.error?.code))throw block('openai_rate_limited');
+    throw uncertain();
+   }
+   if(response.status===402){await response.body?.cancel();throw block('openai_credit_unavailable');}
+   if([400,401,403,404,413,422].includes(response.status)){await response.body?.cancel();throw block('groq_request_rejected');}
+   if(response.status!==200){await response.body?.cancel();throw uncertain();}
+   await input.onDiagnostic?.({phase:'body',code:'body_read_started'});
+   const data=await readSmallJson(response,131072);
+   if(signal.aborted||data?.object!=='response'||data.model!==OPENAI_MODEL||!Array.isArray(data.output)
+     ||data.service_tier!=null&&data.service_tier!=='default')throw uncertain();
+   const providerUsage=sanitizeProviderUsage({v:1,provider:'openai',model:data.model,requestId:response.requestId,
+    inputTokens:data.usage?.input_tokens,outputTokens:data.usage?.output_tokens,totalTokens:data.usage?.total_tokens});
+   // Conservative bound for the 12,000-byte input plus instructions and API framing.
+   // The pinned Standard rate supports the $0.025 per-request reservation.
+   if(!providerUsage||providerUsage.inputTokens>20000||providerUsage.outputTokens>maxOutputTokens)throw uncertain();
+   if(data.status==='incomplete'&&data.incomplete_details?.reason==='max_output_tokens'){
+    throw withInvocationDiagnostic(new InvocationIncompleteError(),{
+     phase:'finish_reason',code:'finish_reason_rejected',httpStatus:200,finishReason:'length',
+    });
+   }
+   const messages=data.output.filter(item=>item?.type==='message');
+   const message=messages[0];
+   if(data.status!=='completed'||data.output.some(item=>!['reasoning','message'].includes(item?.type))
+     ||messages.length!==1||message.role!=='assistant'||message.status!=='completed'
+     ||!Array.isArray(message.content)||message.content.some(item=>item?.type!=='output_text'||typeof item.text!=='string'))throw uncertain();
+   const answer=message.content.map(item=>item.text).join('\n').trim();
+   if(!answer||answer.length>15850)throw uncertain();
+   await input.onDiagnostic?.({phase:'validation',code:'response_validated'});
+   return {kind:'answer',outcomeKind:'information',body:`[OpenAI / ${OPENAI_MODEL}]\n${answer}`,
+    providerUsage,statusChange:null,eventId:`resp:${input.requestId}`,owner:input.owner,task:input.task,
+    requestId:input.requestId,attempt:input.attempt};
+  },
+ };
 }
 export function createGroqAdapter({enabled=false,apiKey='',gate=null,fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=30000,model=GROQ_MODEL,alternateModelsEnabled=false,cloudflare=null}={}){
  try{gate=JSON.parse(JSON.stringify(gate));}catch{gate=null;}
