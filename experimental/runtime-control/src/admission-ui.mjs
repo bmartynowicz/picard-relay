@@ -73,8 +73,8 @@ export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled
   replace('04</span>Groq</button>','04</span>OpenAI</button>');
   replace('tabindex="-1">Groq</h1>','tabindex="-1">OpenAI</h1>');
   replace('<dt>Groq availability</dt>','<dt>OpenAI availability</dt>');
-  replace('<dd>Groq · openai/gpt-oss-20b</dd>','<dd>OpenAI · GPT-5 mini</dd>');
-  base=base.replaceAll('Groq · openai/gpt-oss-20b<br>One call','OpenAI · GPT-5 mini<br>One call')
+  replace('<dd>Groq · openai/gpt-oss-20b</dd>','<dd>OpenAI · GPT-6 Luna</dd>');
+  base=base.replaceAll('Groq · openai/gpt-oss-20b<br>One call','OpenAI · GPT-6 Luna<br>One call')
    .replaceAll('to send to Groq','to send to OpenAI').replaceAll('does not call Groq','does not call OpenAI')
    .replaceAll('share with Groq','share with OpenAI')
    .replaceAll('Free-only enrollment','Promotional credit pilot')
@@ -250,7 +250,7 @@ function quotaText(q){
 }
 async function fetchWorkConfig(){
  const generation=workGeneration;
- try{const c=await workRequest('/workspace/config');if(c?.v!==1||c.enabled!==true||typeof c.ready!=='boolean'||!((c.provider==='Groq'&&c.model==='openai/gpt-oss-20b')||(c.provider==='Cloudflare Workers AI'&&c.model==='@cf/openai/gpt-oss-120b')||(c.provider==='OpenAI'&&c.model==='gpt-5-mini-2025-08-07'))||c.limits?.maxCalls!==1||c.limits.maxOutputTokens!==4096||!Number.isFinite(Date.parse(c.observedAt)))throw Error('config');workConfig=c;rememberProgress(c);renderTraining();
+ try{const c=await workRequest('/workspace/config');if(c?.v!==1||c.enabled!==true||typeof c.ready!=='boolean'||!((c.provider==='Groq'&&c.model==='openai/gpt-oss-20b')||(c.provider==='Cloudflare Workers AI'&&c.model==='@cf/openai/gpt-oss-120b')||(c.provider==='OpenAI'&&c.model==='gpt-6-luna'))||c.limits?.maxCalls!==1||c.limits.maxOutputTokens!==4096||!Number.isFinite(Date.parse(c.observedAt)))throw Error('config');workConfig=c;rememberProgress(c);renderTraining();
   $('request-provider').textContent=c.provider+' · '+c.model+' · '+(c.ready?'Ready':availabilityReasons[c.blockingCode]||'Unavailable for new work');
   const root=$('request-setup-list');root.replaceChildren();for(const [label,ok]of [['Owner sign-in',c.setup?.ownerAuthentication],['Durable job storage',c.setup?.durableStorage],['Provider enrollment',c.setup?.providerEnrollment]]){const li=document.createElement('li');li.textContent=label+': '+(ok===true?'ready':'needs attention');root.append(li);}const li=document.createElement('li');li.textContent='Backups: managed by your host operator';root.append(li);
  }catch(e){if(generation!==workGeneration)throw e;workConfig=null;renderTraining();$('request-provider').textContent='Current provider availability unknown.';throw e;}finally{if(generation===workGeneration)workButtons();}
@@ -268,8 +268,8 @@ function renderWorkspaceDraft(d){
  $('request-cost').hidden=false;
  const expired=d.approval.expiresAt<=Date.now();workShowSheet();workSteps('review');$('request-sheet-title').textContent=d.payload.context.title;$('request-state').textContent=expired?'Draft expired':'Ready for your approval';$('request-next').textContent=expired?'Edit the brief to prepare a new request. This draft cannot run.':'Check the exact text and limits. Approval queues this request once.';
  $('request-exact-text').textContent=d.payload.request.text;$('request-exact-context').textContent=d.payload.context.latestFinding;$('request-exact-context-wrap').hidden=!d.payload.context.latestFinding;$('request-result').hidden=true;$('request-approve').hidden=expired;$('request-edit').hidden=false;
- const isOpenai=d.payload.assistantId==='openai:gpt-5-mini-2025-08-07',isCloudflare=d.payload.assistantId==='cloudflare:@cf/openai/gpt-oss-120b';
- const provider=isOpenai?'OpenAI · GPT-5 mini':isCloudflare?'Cloudflare Workers AI · GPT-OSS 120B':'Groq · openai/gpt-oss-20b';
+ const isOpenai=d.payload.assistantId==='openai:gpt-6-luna',isCloudflare=d.payload.assistantId==='cloudflare:@cf/openai/gpt-oss-120b';
+ const provider=isOpenai?'OpenAI · GPT-6 Luna':isCloudflare?'Cloudflare Workers AI · GPT-OSS 120B':'Groq · openai/gpt-oss-20b';
  $('request-observed').textContent='Approval expires '+formatTime(d.approval.expiresAt);const root=$('request-limits');root.replaceChildren();for(const [k,v]of [['Provider',provider],['Calls','1'],['Output ceiling','4,096 tokens'],['Execution','Text proposal only']])workPair(root,k,v);
  $('request-cost').textContent=isOpenai
   ?'Promotional credit pilot. One approved call with a $0.025 reservation. No tools, automatic retries or fallback.'
