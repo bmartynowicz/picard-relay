@@ -10,16 +10,16 @@ const JOB_STATES=['queued','claimed','invoking','completed','failed','blocked','
 export const JOB_REASON_CODES=Object.freeze(['queued','claimed','invoking','completed','result_missing','outcome_uncertain','output_incomplete','scope_expired','scope_revoked','provider_quota','provider_payment','approval_unavailable','request_rejected','recorded_failure','unknown']);
 export function recentJobReason(state,lastError,resultAvailable){
  const {code,diagnostic}=decodeInvocationError(lastError);
- if(state==='uncertain'||code==='groq_outcome_uncertain'||code==='invocation_outcome_uncertain')return 'outcome_uncertain';
+ if(state==='uncertain'||['groq_outcome_uncertain','openai_outcome_uncertain','invocation_outcome_uncertain'].includes(code))return 'outcome_uncertain';
  if(state==='failed'&&code==='groq_output_incomplete'&&isIncompleteDiagnostic(diagnostic))return 'output_incomplete';
  if(['queued','claimed','invoking'].includes(state))return state;
  if(state==='completed')return resultAvailable?'completed':'result_missing';
  if(state==='cancelled'||['owner_revoked','scope_revoked','scope_revoked_or_expired'].includes(code))return 'scope_revoked';
  if(code==='scope_expired')return 'scope_expired';
  if(['groq_quota_exhausted','cloudflare_quota_exhausted','cloudflare_quota_unavailable'].includes(code))return 'provider_quota';
- if(code==='groq_payment_required')return 'provider_payment';
+ if(['groq_payment_required','openai_credit_unavailable'].includes(code))return 'provider_payment';
  if(['groq_free_scope_unavailable','groq_once_allowance_unavailable','groq_cost_enrollment_stopped'].includes(code))return 'approval_unavailable';
- if(['groq_request_rejected','cloudflare_rate_limited','groq_scope_mismatch'].includes(code))return 'request_rejected';
+ if(['groq_request_rejected','cloudflare_rate_limited','openai_rate_limited','groq_scope_mismatch'].includes(code))return 'request_rejected';
  return state==='failed'||state==='blocked'?'recorded_failure':'unknown';
 }
 
