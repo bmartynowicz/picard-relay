@@ -10,13 +10,15 @@ one synthetic brief.
 
 For two Relay instances on the same Linux host, set `BRIDGE_OPENAI_WORKSPACE_PORT`
 on the regular Groq instance to the OpenAI pilot's loopback port. On the pilot,
-set `BRIDGE_WORKSPACE_OWNER_ORIGIN` to the regular console's HTTPS origin and
-`BRIDGE_WORKSPACE_OWNER_PORT` to its loopback port. The regular console then
-offers GPT-6 Luna in the **Provider** menu under **Requests** and shows its
-recent requests there.
+set `BRIDGE_WORKSPACE_OWNER_ORIGIN` to the regular console's HTTPS origin.
+Set `BRIDGE_WORKSPACE_LINK_KEY_FILE` on both instances to root-owned protected
+files containing the same random 32-byte base64url key. The regular console
+offers GPT-6 Luna in the **Provider** menu under **Requests** and shows its recent
+requests there.
 
-The pilot checks the active owner session against the regular Relay over
-loopback. Each OpenAI request still requires its exact approval. The linked
+The regular Relay checks the active owner session and signs each linked
+request before forwarding it over loopback. Each OpenAI request still requires
+its exact approval. The linked
 routes share the pilot's existing $5 cap, reservation directory and workspace
 ledger. Keep the linked service path private to the loopback listeners.
 

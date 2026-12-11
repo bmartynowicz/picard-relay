@@ -10,7 +10,7 @@ import {OPENAI_ASSISTANT_ID,OPENAI_MODEL,OPENAI_RESERVATION_MICROS,OPENAI_RESPON
 import {admissionConfigurationDigest,createRuntimeAdmissionHandlers,prepareAdmissionRuntime} from '../src/admission-runtime.mjs';
 import {admissionHash} from '../src/admission-store.mjs';
 import {openaiHttpsFetch} from '../src/https-fetch.mjs';
-import {CONSOLE_HTML,createBootstrapState,createConsoleHandler,createOwnerAuth,startOracleService} from '../src/oracle-service.mjs';
+import {CONSOLE_HTML,createBootstrapState,createOwnerAuth,startOracleService} from '../src/oracle-service.mjs';
 import {admissionConsoleHtml} from '../src/admission-ui.mjs';
 import {canonical} from '../src/protocol.mjs';
 
@@ -64,7 +64,8 @@ async function startFixture(t,{budget=5000000,outcome='answer',regularConsole}={
  const env={BRIDGE_PROVIDER:'openai',OPENAI_PILOT_ENABLED:'true',OPENAI_PILOT_MARKER_DIRECTORY:markers,
   OPENAI_CREDIT_ENROLLMENT_FILE:protectedFile('enrollment.json',canonical(e)+'\n'),
   OPENAI_API_KEY_FILE:protectedFile('api-key',apiKey,0o600)};
- if(regularConsole)Object.assign(env,{BRIDGE_WORKSPACE_OWNER_ORIGIN:regularConsole.origin,BRIDGE_WORKSPACE_OWNER_PORT:String(regularConsole.port)});
+ if(regularConsole)Object.assign(env,{BRIDGE_WORKSPACE_OWNER_ORIGIN:regularConsole.origin,
+  BRIDGE_WORKSPACE_LINK_KEY_FILE:protectedFile('workspace-link',regularConsole.key)});
  const code=Buffer.alloc(32,8).toString('base64url');
  writeFileSync(join(stateDir,'auth-state.json'),JSON.stringify(createBootstrapState({code,createdAt:f.now(),expiresAt:f.now()+900000})),{mode:0o600});
  const session=await createOwnerAuth({stateDir}).setup({code,password:'SYNTHETIC WORKSPACE FIXTURE 9!'});
@@ -222,22 +223,21 @@ test('an approved GPT-5 mini result remains readable and reserved after switchin
 });
 
 test('the regular console session can approve one capped OpenAI request without a separate login',linuxOnly,async t=>{
- const regularOrigin='https://regular.fixture.invalid',token=Buffer.alloc(32,21).toString('base64url');
+ const regularOrigin='https://regular.fixture.invalid',token=Buffer.alloc(32,21).toString('base64url'),key=Buffer.alloc(32,9).toString('base64url');
  let signedIn=true,primaryHandler;
  const auth={authenticate:async value=>signedIn&&value===token};
- const status=createConsoleHandler({enabled:true,html:'',origins:[regularOrigin],auth,getSnapshot:()=>({v:1})});
  const primary=createServer(async(req,res)=>{
-  if(await status(req,res)||await primaryHandler?.(req,res))return;
+  if(await primaryHandler?.(req,res))return;
   res.writeHead(404,{'Content-Type':'application/json'}).end('{"error":"not_registered"}');
  });
  await new Promise(resolve=>primary.listen(0,'127.0.0.1',resolve));
  t.after(()=>new Promise(resolve=>primary.close(resolve)));
  const port=primary.address().port,headers={host:'regular.fixture.invalid',origin:regularOrigin,'sec-fetch-site':'same-origin',
   'content-type':'application/json',cookie:'__Host-PicardSession='+token,'x-picard-workspace':'openai'};
- const f=await startFixture(t,{budget:OPENAI_RESERVATION_MICROS,regularConsole:{origin:regularOrigin,port}});
+ const f=await startFixture(t,{budget:OPENAI_RESERVATION_MICROS,regularConsole:{origin:regularOrigin,key}});
  t.after(()=>f.stop());
  primaryHandler=createRuntimeAdmissionHandlers({auth,store:{localTestOnly:false},binding:f.binding,origins:[regularOrigin],
-  loadPolicy:()=>null,openaiWorkspacePort:f.address().port});
+  loadPolicy:()=>null,openaiWorkspacePort:f.address().port,workspaceLinkKey:key});
  const through=(path,body,options={})=>f.send(path,body,{port,requestHeaders:{...headers,...options}});
 
  const cfg=await through('/workspace/config');
@@ -245,6 +245,8 @@ test('the regular console session can approve one capped OpenAI request without 
  assert.equal((await through('/workspace/config',undefined,{cookie:f.directCookie})).status,401);
  assert.equal((await through('/workspace/config',undefined,{origin:'https://other.fixture.invalid'})).status,403);
  assert.equal((await through('/workspace/clients')).status,404);
+ assert.equal((await f.send('/linked-workspace/workspace/config',undefined,{requestHeaders:{host:'regular.fixture.invalid',
+  'x-picard-linked-session':token,'x-picard-linked-expiry':String(Date.now()+6000),'x-picard-linked-proof':'B'.repeat(43)}})).status,401);
  const rb=await through('/workspace/drafts',{requestId:randomUUID(),taskId:'board-task-fixture',title:'Same-console test',
   requestText:'Write a synthetic explanation.',context:'',purpose:'sanitized-source-proposal'});
  assert.equal(rb.status,201,JSON.stringify(rb.body));

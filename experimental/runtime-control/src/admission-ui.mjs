@@ -50,6 +50,7 @@ export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled
  replace("ref.textContent=row.ref.slice(0,12);","ref.textContent=row.title||row.ref.slice(0,12);");
  replace('<section id="view-groq"',WORKSPACE_MARKUP+'\n<section id="view-groq"');
  if(openaiCompanionEnabled){
+  base=base.replaceAll('share with Groq','share with the selected provider').replaceAll('Reviewing does not call Groq.','Review saves a draft.');
   replace('<div class="request-tools">','<div class="request-tools"><label for="request-provider-choice">Provider <select id="request-provider-choice"><option value="groq">Groq</option><option value="openai">OpenAI · GPT-6 Luna</option></select></label>');
   replace('<form id="request-form"','<details id="openai-history" hidden><summary>Recent OpenAI requests</summary><ul id="openai-history-list" aria-live="polite"></ul></details><form id="request-form"');
   replace('function readRoute(){',String.raw`function readRoute(){const linked=/^#requests\/openai(?:\/([a-f0-9]{64}))?$/.exec(window.location?.hash||'');if(linked)return {view:'requests',ref:linked[1]||null,provider:'openai'};`);
