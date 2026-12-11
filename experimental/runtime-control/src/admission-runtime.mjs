@@ -12,6 +12,9 @@ import {admissionConsoleHtml} from './admission-ui.mjs';
 import {cloudflareInferenceEndpoint,createCloudflareWorkersAI,groqHttpsFetch,validCloudflareToken} from './https-fetch.mjs';
 import {TextDecoder} from 'node:util';
 import {connect} from 'node:net';
+import {request as loopbackRequest} from 'node:http';
+import {createHmac,timingSafeEqual} from 'node:crypto';
+import {Readable} from 'node:stream';
 
 export const GROQ_REPLACEMENT_SOCKET='/run/picard-groq-replacement.sock';
 export const GROQ_REPLACEMENT_STATUS='/var/lib/picard-groq-replacement/status.json';
@@ -125,15 +128,105 @@ export function createHistoricalModelProofReader({file,sha256}={}){
  };
 }
 
-export function createRuntimeAdmissionHandlers({workspaceEnabled=false,publicTestEnabled=false,badgeInterestEnabled=false,proxyConfigured=false,publicOrigin,auth,store,binding,origins,now,loadPolicy,currentAvailability,readHistoricalModelProof=null,readProviderQuota=null}){
+const WORKSPACE_LINK='/linked-workspace';
+const workspaceLinkRoute=(method,url)=>method==='GET'
+ ? /^\/workspace\/(?:config|history(?:\?cursor=[A-Za-z0-9_-]{1,256})?|drafts\/[a-f0-9-]{36}|requests\/[a-f0-9]{64})$/.test(url)
+ : method==='POST'&&/^\/workspace\/(?:drafts|approvals|requests|(?:reviews|grades)\/[a-f0-9]{64})$/.test(url);
+const linkedPort=value=>typeof value==='string'&&/^\d{4,5}$/.test(value)&&Number(value)>=1024&&Number(value)<=65535;
+function linkedOrigin(value){
+ try{const url=new URL(value);return url.protocol==='https:'&&url.origin===value&&!url.username&&!url.password;}catch{return false;}
+}
+function loopbackWorkspace({port,method,path,headers,body}){
+ return new Promise((resolve,reject)=>{
+  const request=loopbackRequest({hostname:'127.0.0.1',port,method,path,headers,agent:false,signal:AbortSignal.timeout(3500)},response=>{
+   const chunks=[];let size=0;
+   response.on('error',reject);
+   response.on('data',chunk=>{size+=chunk.length;if(size>262144){response.destroy(Error('linked_workspace_response_too_large'));return;}chunks.push(chunk);});
+   response.on('end',()=>resolve({status:response.statusCode,body:Buffer.concat(chunks)}));
+  });
+  request.on('error',reject);
+  request.end(body);
+ });
+}
+function workspaceLinkReply(res,status,body){
+ res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store, private','X-Content-Type-Options':'nosniff'});
+ res.end(body);
+ return true;
+}
+function linkMac(key,values){return createHmac('sha256',key).update(canonical(values)).digest('base64url');}
+function linkProof(key,req,path,session,expiresAt,body){
+ return linkMac(key,['picard-workspace-request-v1',req.method,path,req.headers.host,req.headers.origin??null,
+  req.headers['content-type']??null,session,expiresAt,admissionHash(body)]);
+}
+async function readLinkedBody(req){
+ const chunks=[];let size=0;
+ for await(const chunk of req){size+=chunk.length;if(size>24576)stop('request_too_large');chunks.push(chunk);}
+ return Buffer.concat(chunks);
+}
+function createWorkspaceLinkProxy(port,origins,auth,key,now){
+ const allowed=new Set(origins.map(origin=>new URL(origin).host));
+ return async(req,res)=>{
+  if(req.headers['x-picard-workspace']!=='openai'||!workspaceLinkRoute(req.method,req.url))return workspaceLinkReply(res,404,'{"error":"not_registered"}');
+  const {host,cookie,origin}=req.headers,site=req.headers['sec-fetch-site'];
+  if(!allowed.has(host)||req.headers.authorization!==undefined||!['same-origin','none',undefined].includes(site)||
+     origin!==undefined&&origin!=='https://'+host||req.method==='POST'&&origin!=='https://'+host)return workspaceLinkReply(res,403,'{"error":"auth_failed"}');
+  const matches=typeof cookie==='string'&&cookie.length<=4096?cookie.split(';').map(part=>part.trim()).filter(part=>part.startsWith('__Host-PicardSession=')):[];
+  const token=matches.length===1?matches[0].slice('__Host-PicardSession='.length):'';
+  try{
+   if(!/^[A-Za-z0-9_-]{43}$/.test(token)||!await auth.authenticate(token))return workspaceLinkReply(res,401,'{"error":"auth_failed"}');
+   const body=req.method==='POST'?await readLinkedBody(req):Buffer.alloc(0);
+   const session=linkMac(key,['picard-workspace-session-v1',token]),expiresAt=now()+10000;
+   const proof=linkProof(key,req,req.url,session,expiresAt,body);
+   const reply=await loopbackWorkspace({port,method:req.method,path:WORKSPACE_LINK+req.url,headers:{host,
+    'X-Picard-Linked-Session':session,'X-Picard-Linked-Expiry':String(expiresAt),'X-Picard-Linked-Proof':proof,
+    ...(origin?{origin}:{}),...(req.headers['content-type']?{'Content-Type':req.headers['content-type']}:{}),
+    ...(req.method==='POST'?{'Content-Length':body.length}:{})},body:req.method==='POST'?body:undefined});
+   return workspaceLinkReply(res,reply.status,reply.body);
+  }catch(error){
+   if(error?.code==='request_too_large')return workspaceLinkReply(res,413,'{"error":"request_too_large"}');
+   return workspaceLinkReply(res,503,'{"error":"admission_blocked"}');
+  }
+ };
+}
+async function acceptWorkspaceLink(req,res,path,{origin,key},now,workspace){
+ const session=req.headers['x-picard-linked-session'],expiry=req.headers['x-picard-linked-expiry'],proof=req.headers['x-picard-linked-proof'];
+ const remaining=Number(expiry)-now();
+ if(req.headers.host!==new URL(origin).host||req.headers.cookie!==undefined||
+    ![session,proof].every(value=>typeof value==='string'&&/^[A-Za-z0-9_-]{43}$/.test(value))||
+    typeof expiry!=='string'||!/^\d{13}$/.test(expiry)||remaining<=0||remaining>15000)return workspaceLinkReply(res,401,'{"error":"auth_failed"}');
+ let body;
+ try{body=req.method==='POST'?await readLinkedBody(req):Buffer.alloc(0);}catch{return workspaceLinkReply(res,413,'{"error":"request_too_large"}');}
+ const expected=linkProof(key,req,path,session,Number(expiry),body);
+ if(Number(expiry)<=now()||!timingSafeEqual(Buffer.from(proof),Buffer.from(expected)))return workspaceLinkReply(res,401,'{"error":"auth_failed"}');
+ // Only the authenticated loopback request can enter this workspace handler.
+ // The regular console's cookie never leaves its own service.
+ const input=Readable.from(body.length?[body]:[]);
+ Object.assign(input,{url:path,method:req.method,headers:{...req.headers,cookie:'__Host-PicardSession='+session}});
+ return workspace(input,res);
+}
+
+export function createRuntimeAdmissionHandlers({workspaceEnabled=false,publicTestEnabled=false,badgeInterestEnabled=false,proxyConfigured=false,publicOrigin,auth,store,binding,origins,now=Date.now,loadPolicy,currentAvailability,readHistoricalModelProof=null,readProviderQuota=null,linkedWorkspace=null,openaiWorkspacePort=null,workspaceLinkKey=null}){
  // Public-trial origin is separate authority. The existing private picker keeps
  // its exact six-field binding and rejects every other unexpected field.
  const {publicTestOrigin,...ownerBinding}=binding;
  const handler=createAdmissionHandler({activationEnabled:true,store,auth,loadPolicy,binding:ownerBinding,origins,now,currentAvailability});
  const workspace=createWorkspaceHandler({enabled:workspaceEnabled,store,auth,loadPolicy,binding,origins,now,currentAvailability,readHistoricalModelProof,readProviderQuota});
+ const companion=linkedWorkspace&&createWorkspaceHandler({enabled:workspaceEnabled,store,auth:{authenticate:()=>true},loadPolicy,binding,origins:[linkedWorkspace.origin],now,currentAvailability,readHistoricalModelProof});
+ const proxy=openaiWorkspacePort&&createWorkspaceLinkProxy(openaiWorkspacePort,origins,auth,workspaceLinkKey,now);
  const publicTest=createPublicTestHandler({enabled:publicTestEnabled,proxyConfigured,publicOrigin,auth,store,binding,origins,now,currentAvailability,loadPolicy});
  const badgeInterest=createBadgeInterestHandler({enabled:badgeInterestEnabled,proxyConfigured,publicOrigin,store,binding,origins,now});
- return async(req,res)=>await badgeInterest(req,res)||await publicTest(req,res)||await workspace(req,res)||await handler(req,res);
+ return async(req,res)=>{
+  const url=req.url??'';
+  if(url.startsWith(WORKSPACE_LINK+'/')){
+   const path=url.slice(WORKSPACE_LINK.length);
+   if(!companion||req.headers.authorization!==undefined||!workspaceLinkRoute(req.method,path))return workspaceLinkReply(res,404,'{"error":"not_registered"}');
+   return acceptWorkspaceLink(req,res,path,linkedWorkspace,now,companion);
+  }
+  if(url.startsWith('/workspace/')&&req.headers['x-picard-workspace']!==undefined){
+   return proxy?proxy(req,res):workspaceLinkReply(res,503,'{"error":"admission_blocked"}');
+  }
+  return await badgeInterest(req,res)||await publicTest(req,res)||await workspace(req,res)||await handler(req,res);
+ };
 }
 export function prepareAdmissionRuntime({activationEnabled=false,config,env=process.env,now=Date.now,fetchImpl=groqHttpsFetch,cloudflareFetchImpl,openaiFetchImpl}={}){
  if(activationEnabled!==true)return null;
@@ -149,6 +242,13 @@ export function prepareAdmissionRuntime({activationEnabled=false,config,env=proc
  if(!useOpenai&&config.admissionReusableBoardEnabled===true&&config.admissionSignedBridgeEnabled!==true)stop('admission_configuration_invalid');
  if(config.admissionMeasurementRunsEnabled===true&&config.admissionReusableBoardEnabled!==true)stop('admission_configuration_invalid');
  if(config.workspaceEnabled===true&&config.admissionReusableBoardEnabled!==true)stop('admission_configuration_invalid');
+ const openaiWorkspacePort=env.BRIDGE_OPENAI_WORKSPACE_PORT;
+ const linkedWorkspaceOrigin=env.BRIDGE_WORKSPACE_OWNER_ORIGIN;
+ if(openaiWorkspacePort!==undefined&&(!groqConfigured||!config.workspaceEnabled||!linkedPort(openaiWorkspacePort)||Number(openaiWorkspacePort)===config.port))stop('admission_configuration_invalid');
+ if(linkedWorkspaceOrigin!==undefined&&(!useOpenai||!linkedOrigin(linkedWorkspaceOrigin)||config.consoleOrigins.includes(linkedWorkspaceOrigin)))stop('admission_configuration_invalid');
+ const workspaceLinkKey=openaiWorkspacePort||linkedWorkspaceOrigin?readExistingAdmissionFile(env.BRIDGE_WORKSPACE_LINK_KEY_FILE,256,{rootOnly:true}).text.trim():null;
+ if(workspaceLinkKey!==null&&!/^[A-Za-z0-9_-]{43}$/.test(workspaceLinkKey))stop('admission_configuration_invalid');
+ const linkedWorkspace=linkedWorkspaceOrigin?{origin:linkedWorkspaceOrigin,key:workspaceLinkKey}:null;
  const publicTestEnabled=env.BRIDGE_PUBLIC_TEST_ENABLED==='true';
  const badgeInterestEnabled=env.BRIDGE_BADGE_INTEREST_ENABLED==='true';
  if(badgeInterestEnabled&&(config.workspaceEnabled!==true||env.BRIDGE_PUBLIC_TEST_PROXY!=='caddy-overwrite-v1'||!env.BRIDGE_PUBLIC_TEST_ORIGIN))stop('badge_interest_configuration_invalid');
@@ -204,8 +304,8 @@ export function prepareAdmissionRuntime({activationEnabled=false,config,env=proc
   const admissionStore=createAdmissionStore({activationEnabled:true,dbPath:config.dbPath,relayStore:store,now,loadLegacyBaseline,legacyBinding:{...binding,enrollmentId:legacyEnrollmentId},reusableBoardEnabled:config.admissionReusableBoardEnabled===true,measurementRunsEnabled:config.admissionMeasurementRunsEnabled===true,workspaceEnabled:config.workspaceEnabled===true,reusableBinding:{ownerId:binding.ownerId,enrollmentId:binding.enrollmentId,assistantId:binding.assistantId},readLegacyMarkers:names=>readLegacyAdmissionMarkers(markerDirectory,names)});
   try{
   adapter.attachStore(admissionStore,{accepting:()=>control.accepting});
-  const handler=createRuntimeAdmissionHandlers({workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,badgeInterestEnabled,proxyConfigured:env.BRIDGE_PUBLIC_TEST_PROXY==='caddy-overwrite-v1',publicOrigin:env.BRIDGE_PUBLIC_TEST_ORIGIN,auth,store:admissionStore,binding,origins:config.consoleOrigins,now,currentAvailability:adapter.availability,loadPolicy,readProviderQuota:cloudflare?.quota.read,readHistoricalModelProof:createHistoricalModelProofReader({file:env.BRIDGE_HISTORICAL_MODEL_RESULTS_FILE,sha256:env.BRIDGE_HISTORICAL_MODEL_RESULTS_SHA256})});
-  return {handler,groqKeyExpiresAt:groqConfigured?groqKeyExpiresAt:undefined,groqReplacement,readProviderQuota:cloudflare?.quota.read,start:cloudflare?.quota.start,gradeResult:config.workspaceEnabled===true?input=>{admissionStore.recordAttempt(admissionHash(canonical([binding.ownerId,'quality-grades'])));return admissionStore.saveWorkspaceGrade(input);}:null,readGrade:config.workspaceEnabled===true?ref=>admissionStore.workspaceGrade(ref):null,html:admissionConsoleHtml(baseHtml,{activationEnabled:true,workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,cloudflareEnabled:useCloudflare,openaiEnabled:useOpenai}),dispatchStore:{...store,claimNext:input=>adapter.claimNext(input)},close:()=>{cloudflare?.quota.stop();admissionStore.close();}};
+  const handler=createRuntimeAdmissionHandlers({workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,badgeInterestEnabled,proxyConfigured:env.BRIDGE_PUBLIC_TEST_PROXY==='caddy-overwrite-v1',publicOrigin:env.BRIDGE_PUBLIC_TEST_ORIGIN,auth,store:admissionStore,binding,origins:config.consoleOrigins,now,currentAvailability:adapter.availability,loadPolicy,readProviderQuota:cloudflare?.quota.read,readHistoricalModelProof:createHistoricalModelProofReader({file:env.BRIDGE_HISTORICAL_MODEL_RESULTS_FILE,sha256:env.BRIDGE_HISTORICAL_MODEL_RESULTS_SHA256}),linkedWorkspace,openaiWorkspacePort:Number(openaiWorkspacePort)||null,workspaceLinkKey});
+  return {handler,groqKeyExpiresAt:groqConfigured?groqKeyExpiresAt:undefined,groqReplacement,readProviderQuota:cloudflare?.quota.read,start:cloudflare?.quota.start,gradeResult:config.workspaceEnabled===true?input=>{admissionStore.recordAttempt(admissionHash(canonical([binding.ownerId,'quality-grades'])));return admissionStore.saveWorkspaceGrade(input);}:null,readGrade:config.workspaceEnabled===true?ref=>admissionStore.workspaceGrade(ref):null,html:admissionConsoleHtml(baseHtml,{activationEnabled:true,workspaceEnabled:config.workspaceEnabled===true,publicTestEnabled,cloudflareEnabled:useCloudflare,openaiEnabled:useOpenai,openaiCompanionEnabled:openaiWorkspacePort!==undefined}),dispatchStore:{...store,claimNext:input=>adapter.claimNext(input)},close:()=>{cloudflare?.quota.stop();admissionStore.close();}};
   }catch{admissionStore.close();stop('admission_configuration_invalid');}
  }};
 }

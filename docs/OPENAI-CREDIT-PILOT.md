@@ -6,6 +6,22 @@ uses one pinned text model through the OpenAI Responses API. Every request
 requires the existing exact owner-console approval. The first live test uses
 one synthetic brief.
 
+## Use the regular Relay console
+
+For two Relay instances on the same Linux host, set `BRIDGE_OPENAI_WORKSPACE_PORT`
+on the regular Groq instance to the OpenAI pilot's loopback port. On the pilot,
+set `BRIDGE_WORKSPACE_OWNER_ORIGIN` to the regular console's HTTPS origin.
+Set `BRIDGE_WORKSPACE_LINK_KEY_FILE` on both instances to root-owned protected
+files containing the same random 32-byte base64url key. The regular console
+offers GPT-6 Luna in the **Provider** menu under **Requests** and shows its recent
+requests there.
+
+The regular Relay checks the active owner session and signs each linked
+request before forwarding it over loopback. Each OpenAI request still requires
+its exact approval. The linked
+routes share the pilot's existing $5 cap, reservation directory and workspace
+ledger. Keep the linked service path private to the loopback listeners.
+
 ## Verify the funding
 
 In the OpenAI Platform organization receiving the subscription benefit, check

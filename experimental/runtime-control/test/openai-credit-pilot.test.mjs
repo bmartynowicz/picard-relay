@@ -1,13 +1,13 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
-import {request} from 'node:http';
+import {createServer,request} from 'node:http';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {fixture,origin,syntheticLegacyBaseline} from '../../../test/fixtures/admission-fixture.mjs';
 import {OPENAI_ASSISTANT_ID,OPENAI_MODEL,OPENAI_RESERVATION_MICROS,OPENAI_RESPONSES_ENDPOINT,RETIRED_OPENAI_ASSISTANT_ID,RETIRED_OPENAI_MODEL,supportedAdmissionAssistant,validOpenaiEnrollment,openaiCreditEvidenceCurrent} from '../src/admission-enrollment.mjs';
-import {admissionConfigurationDigest,prepareAdmissionRuntime} from '../src/admission-runtime.mjs';
+import {admissionConfigurationDigest,createRuntimeAdmissionHandlers,prepareAdmissionRuntime} from '../src/admission-runtime.mjs';
 import {admissionHash} from '../src/admission-store.mjs';
 import {openaiHttpsFetch} from '../src/https-fetch.mjs';
 import {CONSOLE_HTML,createBootstrapState,createOwnerAuth,startOracleService} from '../src/oracle-service.mjs';
@@ -41,7 +41,7 @@ test('credit evidence has a fixed funding ceiling and an expiry, and the opt-in 
  assert.doesNotMatch(admissionConsoleHtml(CONSOLE_HTML,{activationEnabled:true,workspaceEnabled:true}),/<dt>OpenAI availability<\/dt>/);
 });
 
-async function startFixture(t,{budget=5000000,outcome='answer'}={}){
+async function startFixture(t,{budget=5000000,outcome='answer',regularConsole}={}){
  const f=await fixture(t);
  const {ownerId,taskId}=f.binding;
  const e=enrollment(ownerId,f.now(),budget),enrollmentId=admissionHash(canonical(e));
@@ -64,6 +64,8 @@ async function startFixture(t,{budget=5000000,outcome='answer'}={}){
  const env={BRIDGE_PROVIDER:'openai',OPENAI_PILOT_ENABLED:'true',OPENAI_PILOT_MARKER_DIRECTORY:markers,
   OPENAI_CREDIT_ENROLLMENT_FILE:protectedFile('enrollment.json',canonical(e)+'\n'),
   OPENAI_API_KEY_FILE:protectedFile('api-key',apiKey,0o600)};
+ if(regularConsole)Object.assign(env,{BRIDGE_WORKSPACE_OWNER_ORIGIN:regularConsole.origin,
+  BRIDGE_WORKSPACE_LINK_KEY_FILE:protectedFile('workspace-link',regularConsole.key)});
  const code=Buffer.alloc(32,8).toString('base64url');
  writeFileSync(join(stateDir,'auth-state.json'),JSON.stringify(createBootstrapState({code,createdAt:f.now(),expiresAt:f.now()+900000})),{mode:0o600});
  const session=await createOwnerAuth({stateDir}).setup({code,password:'SYNTHETIC WORKSPACE FIXTURE 9!'});
@@ -103,9 +105,9 @@ async function startFixture(t,{budget=5000000,outcome='answer'}={}){
   service=await startOracleService(config,feature.adapter,{installSignals:false,admissionFactory:feature.attach,intervalMs:20});
  }
  async function restart(){await service.shutdown();await start();}
- async function send(path,body){
+ async function send(path,body,{port=service.address().port,requestHeaders=headers}={}){
   return new Promise((resolve,reject)=>{
-   const req=request('http://127.0.0.1:'+service.address().port+path,{method:body?'POST':'GET',headers},res=>{
+   const req=request('http://127.0.0.1:'+port+path,{method:body?'POST':'GET',headers:requestHeaders},res=>{
     const chunks=[];
     res.on('data',chunk=>chunks.push(chunk));
     res.on('error',reject);
@@ -144,7 +146,9 @@ async function startFixture(t,{budget=5000000,outcome='answer'}={}){
   assert.fail(JSON.stringify(result.body));
  }
  await start();
- return {send,approve,waitFor,restart,start,stop:()=>service.shutdown(),latch,tick:f.tick,calls:()=>calls,dbPath:f.dbPath};
+ return {send,approve,waitFor,restart,start,stop:()=>service.shutdown(),latch,tick:f.tick,calls:()=>calls,dbPath:f.dbPath,
+  address:()=>service.address(),binding:{...f.binding,assistantId:OPENAI_ASSISTANT_ID,enrollmentId,configurationSha256},
+  directCookie:headers.cookie,expectGrant:id=>{grantId=id;}};
 }
 
 function saveFixtureAsRetiredRequest(dbPath,ref){
@@ -216,6 +220,52 @@ test('an approved GPT-5 mini result remains readable and reserved after switchin
   assert.equal(current.ready,false);
   assert.equal(f.calls(),1);
  }finally{await f.stop();}
+});
+
+test('the regular console session can approve one capped OpenAI request without a separate login',linuxOnly,async t=>{
+ const regularOrigin='https://regular.fixture.invalid',token=Buffer.alloc(32,21).toString('base64url'),key=Buffer.alloc(32,9).toString('base64url');
+ let signedIn=true,primaryHandler;
+ const auth={authenticate:async value=>signedIn&&value===token};
+ const primary=createServer(async(req,res)=>{
+  if(await primaryHandler?.(req,res))return;
+  res.writeHead(404,{'Content-Type':'application/json'}).end('{"error":"not_registered"}');
+ });
+ await new Promise(resolve=>primary.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>primary.close(resolve)));
+ const port=primary.address().port,headers={host:'regular.fixture.invalid',origin:regularOrigin,'sec-fetch-site':'same-origin',
+  'content-type':'application/json',cookie:'__Host-PicardSession='+token,'x-picard-workspace':'openai'};
+ const f=await startFixture(t,{budget:OPENAI_RESERVATION_MICROS,regularConsole:{origin:regularOrigin,key}});
+ t.after(()=>f.stop());
+ primaryHandler=createRuntimeAdmissionHandlers({auth,store:{localTestOnly:false},binding:f.binding,origins:[regularOrigin],
+  loadPolicy:()=>null,openaiWorkspacePort:f.address().port,workspaceLinkKey:key});
+ const through=(path,body,options={})=>f.send(path,body,{port,requestHeaders:{...headers,...options}});
+
+ const cfg=await through('/workspace/config');
+ assert.equal(cfg.status,200);assert.equal(cfg.body.model,OPENAI_MODEL);assert.equal(cfg.body.ready,true);
+ assert.equal((await through('/workspace/config',undefined,{cookie:f.directCookie})).status,401);
+ assert.equal((await through('/workspace/config',undefined,{origin:'https://other.fixture.invalid'})).status,403);
+ assert.equal((await through('/workspace/clients')).status,404);
+ assert.equal((await f.send('/linked-workspace/workspace/config',undefined,{requestHeaders:{host:'regular.fixture.invalid',
+  'x-picard-linked-session':token,'x-picard-linked-expiry':String(Date.now()+6000),'x-picard-linked-proof':'B'.repeat(43)}})).status,401);
+ const rb=await through('/workspace/drafts',{requestId:randomUUID(),taskId:'board-task-fixture',title:'Same-console test',
+  requestText:'Write a synthetic explanation.',context:'',purpose:'sanitized-source-proposal'});
+ assert.equal(rb.status,201,JSON.stringify(rb.body));
+ const {payload,draftSha256}=rb.body.draft;
+ f.expectGrant(payload.grantId);
+ const approval=await through('/workspace/approvals',{requestId:payload.requestId});
+ assert.equal(approval.status,200);
+ const exact={requestId:payload.requestId,draftSha256,nonce:approval.body.nonce,approve:true};
+ assert.equal(f.calls(),0);
+ assert.equal((await through('/workspace/requests',exact)).status,201);
+ const saved=await f.waitFor(payload.eventId,'completed');
+ const fromRegular=await through('/workspace/requests/'+payload.eventId);
+ assert.equal(fromRegular.body.result.sha256,saved.result.sha256);
+ assert.equal(fromRegular.body.request.taskId,'board-task-fixture');
+ assert.equal((await through('/workspace/config')).body.ready,false);
+ signedIn=false;
+ assert.equal((await through('/workspace/requests/'+payload.eventId)).status,401);
+ assert.equal((await f.send('/workspace/requests/'+payload.eventId)).status,200);
+ assert.equal(f.calls(),1);
 });
 
 for(const [outcome,state,reason]of [['credits','blocked','provider_payment'],['timeout','uncertain','outcome_uncertain']]){

@@ -1,9 +1,9 @@
 // Compose the owner workspace only when server-side admission is enabled.
 // No external library, resource, credential, HTML interpolation of private data.
-export function admissionConsoleHtml(base,{activationEnabled=false,workspaceEnabled=false,publicTestEnabled=false,cloudflareEnabled=false,openaiEnabled=false}={}){
+export function admissionConsoleHtml(base,{activationEnabled=false,workspaceEnabled=false,publicTestEnabled=false,cloudflareEnabled=false,openaiEnabled=false,openaiCompanionEnabled=false}={}){
  if(activationEnabled!==true)return base;
  if(publicTestEnabled===true){if(base.split('<h2>Updater</h2>').length!==2)throw Error('admission_document_invalid');base=base.replace('<h2>Updater</h2>','<h2>Public trial</h2><p><a href="/public-test/manage">Manage test allowance →</a></p><h2>Updater</h2>');}
- if(workspaceEnabled===true)return workspaceConsoleHtml(base,{cloudflareEnabled,openaiEnabled});
+ if(workspaceEnabled===true)return workspaceConsoleHtml(base,{cloudflareEnabled,openaiEnabled,openaiCompanionEnabled});
  const replace=(old,value)=>{if(base.split(old).length!==2)throw Error('admission_document_invalid');base=base.replace(old,value);};
  replace('<button id="nav-groq"','<button id="nav-requests" type="button" aria-controls="view-requests"><span class="nav-index" aria-hidden="true">03</span>Requests</button><button id="nav-groq"');
  replace('03</span>Groq','04</span>Groq');replace('04</span>System','05</span>System');
@@ -33,7 +33,7 @@ export function admissionConsoleHtml(base,{activationEnabled=false,workspaceEnab
 
 // Bind the review to one immutable proposal, never to a task title or future call.
 
-export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled=false}={}){
+export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled=false,openaiCompanionEnabled=false}={}){
  const replace=(from,to)=>{if(base.split(from).length!==2)throw Error('workspace_document_invalid');base=base.replace(from,to);};
  replace('<button id="nav-groq"','<button id="nav-requests" type="button" aria-controls="view-requests"><span class="nav-index" aria-hidden="true">03</span>Requests</button><button id="nav-groq"');
  replace('03</span>Groq','04</span>Groq');replace('04</span>System','05</span>System');
@@ -49,6 +49,14 @@ export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled
  replace("identity.textContent=row.ref.slice(0,12);","identity.textContent=row.title||row.ref.slice(0,12);");
  replace("ref.textContent=row.ref.slice(0,12);","ref.textContent=row.title||row.ref.slice(0,12);");
  replace('<section id="view-groq"',WORKSPACE_MARKUP+'\n<section id="view-groq"');
+ if(openaiCompanionEnabled){
+  base=base.replaceAll('share with Groq','share with the selected provider').replaceAll('Reviewing does not call Groq.','Review saves a draft.');
+  replace('<div class="request-tools">','<div class="request-tools"><label for="request-provider-choice">Provider <select id="request-provider-choice"><option value="groq">Groq</option><option value="openai">OpenAI · GPT-6 Luna</option></select></label>');
+  replace('<form id="request-form"','<details id="openai-history" hidden><summary>Recent OpenAI requests</summary><ul id="openai-history-list" aria-live="polite"></ul></details><form id="request-form"');
+  replace('function readRoute(){',String.raw`function readRoute(){const linked=/^#requests\/openai(?:\/([a-f0-9]{64}))?$/.exec(window.location?.hash||'');if(linked)return {view:'requests',ref:linked[1]||null,provider:'openai'};`);
+  replace("const hash='#'+preferredRoute.view+(preferredRoute.ref?'/'+preferredRoute.ref:'');","const hash='#'+preferredRoute.view+(preferredRoute.view==='requests'&&preferredRoute.provider==='openai'?'/openai':'')+(preferredRoute.ref?'/'+preferredRoute.ref:'');");
+  replace("preferredRoute={view,ref:view==='jobs'?selectedRef:preferredRoute.view===view?preferredRoute.ref:null};","preferredRoute={view,ref:view==='jobs'?selectedRef:preferredRoute.view===view?preferredRoute.ref:null,provider:view==='requests'&&preferredRoute.view==='requests'?preferredRoute.provider:undefined};");
+ }
  replace('<button id="jobs-refresh"','<div class="view-actions"><button id="next-jobs" class="request-primary" type="button" hidden>New request</button><button id="jobs-refresh"');
  replace('Refresh jobs</button></div>','Refresh jobs</button></div></div>');
  for(const view of ['groq','system'])replace('<h1 id="heading-'+view+'" tabindex="-1">'+(view==='groq'?'Groq':'System')+'</h1></div></div>','<h1 id="heading-'+view+'" tabindex="-1">'+(view==='groq'?'Groq':'System')+'</h1></div><button id="next-'+view+'" class="request-primary" type="button" hidden>New request</button></div>');
@@ -57,7 +65,7 @@ export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled
  replace('<button class="logout"','<button id="walkthrough-replay" type="button" hidden>Replay walkthrough</button><button class="logout"');
  replace(' showGroq(data);'," showGroq(data);$('walkthrough-replay').hidden=false;if(!workConfigAttempted)void workLoadConfig().catch(()=>{});else renderTraining();");
  replace('</style>',WORKSPACE_STYLE+'\n</style>');
- replace('motion();void boot();',WORKSPACE_SCRIPT()+'\nmotion();void boot();');
+ replace('motion();void boot();','const workspaceOpenaiChoice='+JSON.stringify(openaiCompanionEnabled)+';\n'+WORKSPACE_SCRIPT()+'\nmotion();void boot();');
  base=base.replace('renderWorkspaceResult(workResult);}workNotice(workFresh?', 'renderWorkspaceResult(workResult);revealWindshieldResult(ref);}workNotice(workFresh?');
  if(cloudflareEnabled){
   replace('04</span>Groq</button>','04</span>Cloudflare</button>');
@@ -142,6 +150,7 @@ const workRanks=${JSON.stringify(WORK_RANKS)};
 let walkthroughReviewed;
 let workConfigAttempted=false,workConfigFlight=null,workGraduated=false,workProgress=null;
 let workConfig=null,workDraft=null,workResult=null,workRef=null,workBusy=false,workGeneration=0,workTimer=null,workRead=null,workFresh=false,workDraftId=null,workHandoff='';
+let workProvider='groq';
 const workControllers=new Set(),workDownloads=new Set();
 const workFields=['request-title','request-text','request-context','request-task'];
 function stopWorkspacePoll(){clearTimeout(workTimer);workTimer=null;}
@@ -202,9 +211,13 @@ function trainingAction(){
  if(action.kind==='review'){const ref=workProgress?.reviewRef??jobRows.find(row=>row.state==='completed'&&row.resultAvailable)?.ref;if(ref){workNavigate(ref);showView('requests');}else{$('jobs-filter').value='completed';showView('jobs');paintJobs();}return;}
  showView('requests');if(action.kind==='setup'){$('request-setup-list').closest?.('details')?.setAttribute('open','');return;}newWorkspaceRequest();if(workAdvanced())$('request-context-details').open=true;
 }
-function clearWorkspace(){
- walkthroughReviewed=undefined;$('first-run-walkthrough').open=false;$('first-run-walkthrough').hidden=true;$('walkthrough-replay').hidden=true;
- clearTraining();workConfigAttempted=false;workConfigFlight=null;workGraduated=false;workProgress=null;
+function clearWorkspace({keepProgress=false}={}){
+ if(!keepProgress){
+  walkthroughReviewed=undefined;$('first-run-walkthrough').open=false;$('first-run-walkthrough').hidden=true;$('walkthrough-replay').hidden=true;
+  clearTraining();workGraduated=false;workProgress=null;workProvider='groq';
+ }
+ workConfigAttempted=false;workConfigFlight=null;
+ if(workspaceOpenaiChoice){$('openai-history').open=false;$('openai-history').hidden=true;$('openai-history-list').replaceChildren();}
  workGeneration++;stopWorkspacePoll();for(const c of workControllers)c.abort();workControllers.clear();workRead=null;for(const url of workDownloads)URL.revokeObjectURL(url);workDownloads.clear();workConfig=null;workDraft=null;workResult=null;workRef=null;workDraftId=null;workBusy=false;workFresh=false;workHandoff='';
  for(const id of [...workFields,'request-review-note','request-grade-score','request-grade-note'])$(id).value='';
  for(const id of ['request-exact-text','request-exact-context','request-original','request-sheet-title','request-next','request-state','request-observed','request-review-summary'])$(id).textContent='';
@@ -214,13 +227,16 @@ function clearWorkspace(){
 }
 async function workRequest(path,body,controller=new AbortController()){
  const generation=workGeneration;workControllers.add(controller);const timer=setTimeout(()=>controller.abort(),8000);
- try{const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,...(body===undefined?{}:{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
+ const headers={...(body===undefined?{}:{'Content-Type':'application/json'}),...(workProvider==='openai'?{'X-Picard-Workspace':'openai'}:{})};
+ try{const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers,...(body===undefined?{}:{body:JSON.stringify(body)})});
+  if(controller.signal.aborted||generation!==workGeneration||!authenticated)throw Error('aborted');
   if(response.status===401||response.status===403){showAuth('login','Please sign in to view your requests.');throw Error('auth');}
   const value=await response.json();if(controller.signal.aborted||generation!==workGeneration||!authenticated)throw Error('aborted');if(!response.ok){const e=Error('workspace');e.status=response.status;e.code=value?.error;throw e;}return value;
  }finally{clearTimeout(timer);workControllers.delete(controller);}
 }
 function workCounts(){for(const [id,max]of [['request-title',200],['request-text',4000],['request-context',4000]])$(id+'-count').textContent=$(id).value.length.toLocaleString()+' / '+max.toLocaleString();}
 function workButtons(){
+ if(workspaceOpenaiChoice)$('request-provider-choice').disabled=workBusy;
  const configCurrent=workConfig&&Date.now()-Date.parse(workConfig.observedAt)<60000&&Date.now()-Date.parse(workConfig.observedAt)>=-5000;
  if(workConfig&&!configCurrent)$('request-provider').textContent='Availability needs a fresh check. Select Refresh.';
  for(const id of ['request-prepare','request-edit','request-new','request-refresh','request-check','request-accept','request-changes'])$(id).disabled=workBusy;
@@ -250,12 +266,41 @@ function quotaText(q){
 }
 async function fetchWorkConfig(){
  const generation=workGeneration;
- try{const c=await workRequest('/workspace/config');if(c?.v!==1||c.enabled!==true||typeof c.ready!=='boolean'||!((c.provider==='Groq'&&c.model==='openai/gpt-oss-20b')||(c.provider==='Cloudflare Workers AI'&&c.model==='@cf/openai/gpt-oss-120b')||(c.provider==='OpenAI'&&c.model==='gpt-6-luna'))||c.limits?.maxCalls!==1||c.limits.maxOutputTokens!==4096||!Number.isFinite(Date.parse(c.observedAt)))throw Error('config');workConfig=c;rememberProgress(c);renderTraining();
+ try{const c=await workRequest('/workspace/config');if(c?.v!==1||c.enabled!==true||typeof c.ready!=='boolean'||!((c.provider==='Groq'&&c.model==='openai/gpt-oss-20b')||(c.provider==='Cloudflare Workers AI'&&c.model==='@cf/openai/gpt-oss-120b')||(c.provider==='OpenAI'&&c.model==='gpt-6-luna'))||workspaceOpenaiChoice&&c.provider!==(workProvider==='openai'?'OpenAI':'Groq')||c.limits?.maxCalls!==1||c.limits.maxOutputTokens!==4096||!Number.isFinite(Date.parse(c.observedAt)))throw Error('config');workConfig=c;rememberProgress(c);renderTraining();
   $('request-provider').textContent=c.provider+' · '+c.model+' · '+(c.ready?'Ready':availabilityReasons[c.blockingCode]||'Unavailable for new work');
   const root=$('request-setup-list');root.replaceChildren();for(const [label,ok]of [['Owner sign-in',c.setup?.ownerAuthentication],['Durable job storage',c.setup?.durableStorage],['Provider enrollment',c.setup?.providerEnrollment]]){const li=document.createElement('li');li.textContent=label+': '+(ok===true?'ready':'needs attention');root.append(li);}const li=document.createElement('li');li.textContent='Backups: managed by your host operator';root.append(li);
  }catch(e){if(generation!==workGeneration)throw e;workConfig=null;renderTraining();$('request-provider').textContent='Current provider availability unknown.';throw e;}finally{if(generation===workGeneration)workButtons();}
 }
-function workNavigate(ref,replace=false){workRef=ref;preferredRoute={view:'requests',ref};writeRoute(replace);}
+function workNavigate(ref,replace=false){workRef=ref;preferredRoute={view:'requests',ref,...(workProvider==='openai'?{provider:'openai'}:{})};writeRoute(replace);}
+function chooseWorkspaceProvider(provider){
+ if(provider===workProvider)return;
+ const preserve=$('request-compose').hidden===false;
+ const fields=preserve?[...workFields,'request-template','request-purpose'].map(id=>[id,$(id).value]):[];
+ clearWorkspace({keepProgress:true});
+ workProvider=provider;
+ $('openai-history').hidden=provider!=='openai';
+ for(const [id,value]of fields)$(id).value=value;
+ workCounts();
+}
+async function readOpenaiHistory(){
+ if(!authenticated||workProvider!=='openai'||!$('openai-history').open)return;
+ const generation=workGeneration,list=$('openai-history-list');
+ try{
+  const page=await workRequest('/workspace/history');
+  if(!Array.isArray(page?.rows)||page.rows.length>50)throw Error('history');
+  const items=page.rows.map(row=>{
+   if(!/^[a-f0-9]{64}$/.test(row?.ref)||typeof row.title!=='string'||row.title.length>200)throw Error('history');
+   const li=document.createElement('li'),button=document.createElement('button');
+   button.type='button';button.textContent=row.title;
+   button.addEventListener('click',()=>{if(workProvider==='openai'&&!workBusy){workNavigate(row.ref);void loadWorkspace();}});
+   li.append(button);return li;
+  });
+  if(!items.length){const li=document.createElement('li');li.textContent='No saved OpenAI requests.';items.push(li);}
+  if(generation===workGeneration)list.replaceChildren(...items);
+ }catch{
+  if(generation===workGeneration&&authenticated){const li=document.createElement('li');li.textContent='OpenAI history could not be loaded.';list.replaceChildren(li);}
+ }
+}
 function newWorkspaceRequest(){
  if(workBusy)return;stopWorkspacePoll();workRead?.abort();workRead=null;workDraft=null;workResult=null;workRef=null;workDraftId=null;workFresh=false;workHandoff='';
  for(const id of [...workFields,'request-review-note','request-grade-score','request-grade-note'])$(id).value='';$('request-grade-details').open=false;$('request-template').value='custom';$('request-purpose').value='sanitized-source-proposal';$('request-context-details').open=false;
@@ -314,7 +359,12 @@ function renderWorkspaceGrade(grade){
  for(const g of [...(grade?.history??[])].reverse()){const li=document.createElement('li');li.textContent=label(g)+' · '+formatTime(g.recordedAt)+(g.note?'\n'+g.note:'');root.append(li);}
 }
 async function loadWorkspace(){
- if(!authenticated||workBusy)return;const generation=workGeneration;
+ if(!authenticated)return;
+ if(workspaceOpenaiChoice){
+  chooseWorkspaceProvider(preferredRoute.provider==='openai'?'openai':'groq');
+  $('request-provider-choice').value=workProvider;
+ }
+ if(workBusy)return;const generation=workGeneration;
  try{await workLoadConfig();if(generation!==workGeneration)return;const ref=preferredRoute.view==='requests'?preferredRoute.ref:null;if(ref){if(workRef!==ref){workRead?.abort();workRead=null;workDraft=null;workResult=null;workFresh=false;workRef=ref;}await readWorkspaceRequest();}else if(!workDraft&&!workResult){$('request-compose').hidden=false;$('request-sheet').hidden=true;workNotice('');}}
  catch{if(generation===workGeneration&&authenticated)workNotice('Availability could not be checked. Saved results can still be read with Check saved status.',true);if(workRef)await readWorkspaceRequest();}finally{workSchedule();}
 }
@@ -335,7 +385,9 @@ async function readWorkspaceRequest(){
  finally{if(workRead===controller)workRead=null;workButtons();workSchedule();}
 }
 async function approveWorkspace(){
- if($('request-approve').disabled||!workDraft)return;const draft=workDraft,generation=workGeneration;workBusy=true;workButtons();
+ if($('request-approve').disabled||!workDraft)return;
+ if(workspaceOpenaiChoice&&workDraft.payload.assistantId!==(workProvider==='openai'?'openai:gpt-6-luna':'groq:openai/gpt-oss-20b')){workNotice('The draft belongs to a different provider. Review it before approving.',true);return;}
+ const draft=workDraft,generation=workGeneration;workBusy=true;workButtons();
  try{await workLoadConfig();if(!workConfig?.ready)throw Error('unavailable');const proof=await workRequest('/workspace/approvals',{requestId:draft.payload.requestId});
   if(proof.ref!==draft.payload.eventId)throw Error('approval');if(!proof.existing){if(proof.draftSha256!==draft.draftSha256||!/^[A-Za-z0-9_-]{43}$/.test(proof.nonce??''))throw Error('approval');await workRequest('/workspace/requests',{requestId:draft.payload.requestId,nonce:proof.nonce,draftSha256:draft.draftSha256,approve:true});}
   if(generation===workGeneration){workHandoff='saved';renderWorkHandoff();await readWorkspaceRequest();if(workFresh)workNotice('Registered once. Following the saved request.');}
@@ -381,6 +433,12 @@ $('request-form').addEventListener('submit',prepareWorkspace);$('request-new').a
 for(const id of workFields)$(id).addEventListener('input',()=>{workDraftId=null;workCounts();});
 $('request-template').addEventListener('change',()=>{if(['code','review'].includes($('request-template').value)&&!workAdvanced()){$('request-template').value='custom';return;}const templates={checklist:'Turn the notes below into a short checklist. Put the next action first and flag blockers. Use only the details in my notes.\n\nNotes:\n',code:'Propose a small implementation for the following requirement. Include the code, assumptions, and focused verification steps.\n\nRequirement:\n',review:'Review the following public material. Identify specific problems, explain their impact, and suggest corrections.\n\nMaterial:\n',explain:'Explain the following topic in plain language. Include one concrete example and the main limitations.\n\nTopic:\n'};const text=templates[$('request-template').value];if(text)$('request-text').value=text;$('request-purpose').value=$('request-template').value==='review'?'public-source-review':'sanitized-source-proposal';workDraftId=null;workCounts();});
 $('workspace-open-job').addEventListener('click',()=>{if(selectedRef){workRef=selectedRef;preferredRoute={view:'requests',ref:selectedRef};writeRoute();showView('requests');}});
+if(workspaceOpenaiChoice)$('request-provider-choice').addEventListener('change',()=>{
+ if(workBusy)return;
+ chooseWorkspaceProvider($('request-provider-choice').value==='openai'?'openai':'groq');
+ workNavigate(null);void loadWorkspace();
+});
+if(workspaceOpenaiChoice)$('openai-history').addEventListener('toggle',readOpenaiHistory);
 $('request-copy').addEventListener('click',async()=>{if(!workResult?.resultAvailable)return;try{await navigator.clipboard.writeText(workResult.result.body);workNotice('Answer copied.');}catch{workNotice('Copy is unavailable in this browser. Use Download answer or select Original saved text.',true);}});
 $('request-download').addEventListener('click',()=>{if(workResult?.resultAvailable)workDownload('picard-'+workRef.slice(0,12)+'.md',workResult.result.body);});
 $('request-handoff').addEventListener('click',()=>{if(workResult?.resultAvailable&&workAdvanced())workDownload('picard-'+workRef.slice(0,12)+'.json',JSON.stringify({schemaVersion:1,product:'Picard Relay',exportedAt:new Date().toISOString(),...workResult,limitations:['Generated proposal; not executed','Usage and billed cost unknown','Review is local to Picard; no Board acceptance implied']},null,2),'application/json;charset=utf-8');});
