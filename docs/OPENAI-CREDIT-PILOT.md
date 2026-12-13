@@ -22,6 +22,51 @@ its exact approval. The linked
 routes share the pilot's existing $5 cap, reservation directory and workspace
 ledger. Keep the linked service path private to the loopback listeners.
 
+## Owner settings in the regular Relay
+
+Open **Settings → OpenAI settings** or use **OpenAI settings** in Requests.
+The panel shows the last verified grant and expiry, the last observed monthly
+project spend, the local limit and the amount reserved for past calls. Spend
+is unavailable until an observation for this month arrives. A reservation
+counts against the pilot even if the provider reports no charge.
+
+After a recent owner sign-in, choose **Change limit** to set a cumulative
+local ceiling in cents between the amount already reserved (minimum $0.03)
+and $5. The provider project limit stays at $5. Less than $0.025 remaining
+pauses new calls. A later change within the same ceiling can restore capacity.
+
+Use **Replace key** with a key from the same OpenAI project. The key needs
+model read and Responses write access. Relay sends a project-scoped
+[model metadata request](https://developers.openai.com/api/reference/resources/models/methods/retrieve)
+to check access before activation. It never generates an answer to test a key.
+The old key stays valid at OpenAI until the owner revokes it there.
+Confirm the replacement with an approved task before revoking the old key.
+Each change restarts only the idle OpenAI service and preserves the ledger.
+Refresh status after an interrupted save. Never submit a second change blindly.
+
+### Operator installation on an existing linked Linux pilot
+
+The helper and systemd units are separate host support files outside the
+signed runtime. Check the service names, configuration paths, SELinux policy,
+socket group and pinned Node interpreter against the host before installation.
+Back up the existing helper and units. While the refresh lock is held, install
+`scripts/picard-openai-credit-refresh.mjs` as root-owned executable
+`/usr/local/sbin/picard-openai-credit-refresh` and the two
+`deploy/picard-openai-admin*` units in `/etc/systemd/system/`. Restore file
+contexts, reload systemd and enable only `picard-openai-admin.socket`.
+The socket accepts one bounded command per connection. The refresh CLI
+and owner changes share `/run/picard-openai-credit-refresh.lock`.
+To disable owner changes, stop and disable that socket. Keep credit refresh
+on the compatible helper so it preserves the chosen ceiling and key.
+
+The regular owner endpoint `GET /workspace/openai-admin` is read-only.
+The matching POST accepts one confirmed limit or key change bound to the
+displayed revision. Linked requests and bearer clients cannot use this path.
+Only the local credit checker can provide a billing observation. Its optional
+`projectSpendMicros` is the displayed month-to-date spend on the verified
+project Limits page, in millionths of a dollar. Omit it if unavailable.
+Configuration changes never advance credit verification time.
+
 ## Verify the funding
 
 In the OpenAI Platform organization receiving the subscription benefit, check

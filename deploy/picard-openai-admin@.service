@@ -1,0 +1,21 @@
+[Unit]
+Description=Check or update one Picard OpenAI setting
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/flock -w 2 /run/picard-openai-credit-refresh.lock /usr/local/lib/board-event-relay/node --jitless /usr/local/sbin/picard-openai-credit-refresh admin
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+RuntimeMaxSec=150
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/etc/systemd/system/picard-openai-pilot.service.d
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true

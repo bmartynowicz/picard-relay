@@ -162,7 +162,7 @@ export function validateHistoricalModelProof(proof,p,row,binding,at){
 
 // Opt-in owner workspace. The signed Board endpoint keeps its own authority;
 // a browser draft is never a signed Board attestation.
-export function createWorkspaceHandler({enabled=false,auth,store,binding,origins=[],now=Date.now,loadPolicy,currentAvailability=()=>null,afterCommit=()=>{},readHistoricalModelProof=null,readProviderQuota=null}={}){
+export function createWorkspaceHandler({enabled=false,auth,store,binding,origins=[],now=Date.now,loadPolicy,currentAvailability=()=>null,afterCommit=()=>{},readHistoricalModelProof=null,readProviderQuota=null,openaiAdmin=null}={}){
  if(enabled!==true)return async()=>false;
  if(!auth||!store||typeof loadPolicy!=='function')stop('admission_configuration_invalid');
  const allowed=new Set(origins),scope=admissionHash(canonical([binding.ownerId,'owner-workspace']));
@@ -217,13 +217,15 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
  return async(req,res)=>{
   const url=typeof req.url==='string'?req.url:'',readDraft=/^\/workspace\/drafts\/([a-f0-9-]{36})$/.exec(url),readResult=/^\/workspace\/requests\/([a-f0-9]{64})$/.exec(url),reviewPath=/^\/workspace\/reviews\/([a-f0-9]{64})$/.exec(url),gradePath=/^\/workspace\/grades\/([a-f0-9]{64})$/.exec(url),historyPath=url==='/workspace/history'||url.startsWith('/workspace/history?');
   const revokeClient=/^\/workspace\/clients\/([a-f0-9-]{36})\/revoke$/.exec(url),clientManagement=url==='/workspace/clients'||!!revokeClient;
-  if(!(req.method==='GET'&&(url==='/workspace/config'||url==='/workspace/clients'||readDraft||readResult||historyPath)||req.method==='POST'&&(['/workspace/drafts','/workspace/approvals','/workspace/client-approvals','/workspace/requests','/workspace/clients'].includes(url)||revokeClient||reviewPath||gradePath)))return false;
+  const admin=openaiAdmin&&url==='/workspace/openai-admin';
+  if(!(req.method==='GET'&&(admin||url==='/workspace/config'||url==='/workspace/clients'||readDraft||readResult||historyPath)||req.method==='POST'&&(admin||['/workspace/drafts','/workspace/approvals','/workspace/client-approvals','/workspace/requests','/workspace/clients'].includes(url)||revokeClient||reviewPath||gradePath)))return false;
   const reply=(status,value)=>{res.writeHead(status,headers);res.end(JSON.stringify(value));return true;};
   let origin;try{const host=req.headers.host,u=new URL('https://'+host);if(typeof host==='string'&&u.host===host&&!u.username&&!u.password&&u.pathname==='/'&&!u.search&&!u.hash)origin=u.origin;}catch{}
   if(!allowed.has(origin)||req.headers.origin!==undefined&&req.headers.origin!==origin||!['same-origin','none',undefined].includes(req.headers['sec-fetch-site'])||req.method==='POST'&&req.headers.origin!==origin)return reply(403,{error:'auth_failed'});
   try{
    const cookies=typeof req.headers.cookie==='string'&&req.headers.cookie.length<=4096?req.headers.cookie.split(';').map(x=>x.trim()).filter(x=>x.startsWith('__Host-PicardSession=')):[];
    const token=cookies.length===1?cookies[0].slice('__Host-PicardSession='.length):'';
+   if(admin&&(req.headers.authorization!==undefined||req.headers['x-picard-workspace']!==undefined))return reply(403,{error:'auth_failed'});
    let client=null;
    if(req.headers.authorization!==undefined){
     // No credential mixing or fallback to an owner cookie on bearer failure.
@@ -231,8 +233,9 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
     client=store.authenticateWorkspaceClient(req.headers.authorization.slice(7),origin);
     if(clientManagement||req.method==='POST'&&(!['/workspace/drafts','/workspace/requests'].includes(url)||client.mode!=='approved-work'))return reply(403,{error:'auth_failed'});
    }else if(!/^[A-Za-z0-9_-]{43}$/.test(token)||!await auth.authenticate(token))return reply(401,{error:'auth_failed'});
-   if(req.method==='POST'&&(clientManagement||url==='/workspace/client-approvals')&&!await auth.authenticate(token,{fresh:true}))return reply(401,{error:'recent_owner_sign_in_required'});
+   if(req.method==='POST'&&(admin||clientManagement||url==='/workspace/client-approvals')&&!await auth.authenticate(token,{fresh:true}))return reply(401,{error:'recent_owner_sign_in_required'});
    if(req.method==='GET'){
+    if(admin)return reply(200,await openaiAdmin({action:'status'}));
     if(url==='/workspace/clients')return reply(200,{v:1,clients:store.listWorkspaceClients(origin)});
     if(historyPath){
      const query=new URL(url,'https://fixture.invalid').searchParams;
@@ -262,6 +265,16 @@ export function createWorkspaceHandler({enabled=false,auth,store,binding,origins
    if(!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type']??''))stop('request_invalid');
    let size=0;const chunks=[];for await(const part of req){const bytes=Buffer.from(part);size+=bytes.length;if(size>24576)stop('request_too_large');chunks.push(bytes);}
    let body;try{body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{stop('request_invalid');}
+   if(admin){
+    if(typeof body?.revision!=='string'||!/^[a-f0-9]{64}$/.test(body.revision)||body.confirm!==true)stop('request_invalid');
+    if(body.action==='key'){
+     if(!exact(body,['action','revision','confirm','key'])||typeof body.key!=='string'||!/^sk-proj-[a-zA-Z0-9_-]{16,500}$/.test(body.key))stop('request_invalid');
+    }else if(body.action!=='limit'||!exact(body,['action','revision','confirm','budgetMicros'])||
+       !Number.isSafeInteger(body.budgetMicros)||body.budgetMicros%10000||body.budgetMicros<30000||body.budgetMicros>5000000)stop('request_invalid');
+    if(!await auth.authenticate(token,{fresh:true}))return reply(401,{error:'recent_owner_sign_in_required'});
+    const result=await openaiAdmin(body);
+    return reply(result.error?409:200,result);
+   }
    if(clientManagement){
     if(revokeClient){if(!exact(body,[]))stop('request_invalid');return reply(200,{v:1,client:store.revokeWorkspaceClient(revokeClient[1],origin)});}
     if(!exact(body,['label','mode','lifetimeMs']))stop('request_invalid');
