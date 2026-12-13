@@ -1,0 +1,12 @@
+[Unit]
+Description=Picard OpenAI owner settings
+[Socket]
+ListenStream=/run/picard-openai-admin.sock
+SocketUser=root
+SocketGroup=board-event-relay
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+RemoveOnStop=true
+[Install]
+WantedBy=sockets.target

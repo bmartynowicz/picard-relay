@@ -128,6 +128,36 @@ export function createHistoricalModelProofReader({file,sha256}={}){
  };
 }
 
+// The regular console talks to the host supervisor directly. No project key
+// or admin operation is ever forwarded to a linked workspace or MCP client.
+const adminSocket='/run/picard-openai-admin.sock';
+export function readAdminReply(raw){
+ const value=JSON.parse(raw);
+ if(['busy','changed','insufficient','stale','invalid_key','same_key','unchanged','stopped','rollback','unknown'].includes(value?.error))return {error:value.error};
+ const {revision,ready,editable,budgetMicros,reservedMicros,creditBalanceMicros,verifiedAt,creditExpiresAt,spendMicros,spendAt,keyUpdatedAt}=value;
+ const amount=n=>Number.isSafeInteger(n)&&n>=0;
+ const stamp=n=>amount(n)&&n>0&&n<8640000000000000;
+ if(value.v!==1||typeof revision!=='string'||!/^[a-f0-9]{64}$/.test(revision)||
+   ![ready,editable].every(b=>typeof b==='boolean')||![budgetMicros,reservedMicros,creditBalanceMicros].every(amount)||
+   budgetMicros<25000||budgetMicros>5000000||![verifiedAt,creditExpiresAt,keyUpdatedAt].every(stamp)||
+   !(spendMicros===null&&spendAt===null||amount(spendMicros)&&stamp(spendAt)))throw Error('admin_unavailable');
+ return {v:1,revision,ready,editable,budgetMicros,reservedMicros,creditBalanceMicros,verifiedAt,creditExpiresAt,spendMicros,spendAt,keyUpdatedAt};
+}
+async function openaiAdminRequest(body){
+ const stat=fs.lstatSync(adminSocket);
+ if(!stat.isSocket()||stat.uid!==0||stat.gid!==process.getgid()||(stat.mode&0o777)!==0o660||fs.realpathSync(adminSocket)!==adminSocket)throw Error('admin_unavailable');
+ return new Promise((resolve,reject)=>{
+  const socket=connect(adminSocket);
+  let reply='';
+  socket.setEncoding('utf8');
+  socket.setTimeout(80000,()=>socket.destroy(Error('admin_timeout')));
+  socket.on('error',reject);
+  socket.once('connect',()=>socket.end(JSON.stringify(body)+'\n'));
+  socket.on('data',part=>{reply+=part;if(reply.length>2048)socket.destroy(Error('admin_unavailable'));});
+  socket.once('end',()=>{try{resolve(readAdminReply(reply));}catch{reject(Error('admin_unavailable'));}});
+ });
+}
+
 const WORKSPACE_LINK='/linked-workspace';
 const workspaceLinkRoute=(method,url)=>method==='GET'
  ? /^\/workspace\/(?:config|history(?:\?cursor=[A-Za-z0-9_-]{1,256})?|drafts\/[a-f0-9-]{36}|requests\/[a-f0-9]{64})$/.test(url)
@@ -210,7 +240,7 @@ export function createRuntimeAdmissionHandlers({workspaceEnabled=false,publicTes
  // its exact six-field binding and rejects every other unexpected field.
  const {publicTestOrigin,...ownerBinding}=binding;
  const handler=createAdmissionHandler({activationEnabled:true,store,auth,loadPolicy,binding:ownerBinding,origins,now,currentAvailability});
- const workspace=createWorkspaceHandler({enabled:workspaceEnabled,store,auth,loadPolicy,binding,origins,now,currentAvailability,readHistoricalModelProof,readProviderQuota});
+ const workspace=createWorkspaceHandler({enabled:workspaceEnabled,store,auth,loadPolicy,binding,origins,now,currentAvailability,readHistoricalModelProof,readProviderQuota,openaiAdmin:openaiWorkspacePort?openaiAdminRequest:null});
  const companion=linkedWorkspace&&createWorkspaceHandler({enabled:workspaceEnabled,store,auth:{authenticate:()=>true},loadPolicy,binding,origins:[linkedWorkspace.origin],now,currentAvailability,readHistoricalModelProof});
  const proxy=openaiWorkspacePort&&createWorkspaceLinkProxy(openaiWorkspacePort,origins,auth,workspaceLinkKey,now);
  const publicTest=createPublicTestHandler({enabled:publicTestEnabled,proxyConfigured,publicOrigin,auth,store,binding,origins,now,currentAvailability,loadPolicy});

@@ -88,7 +88,155 @@ export function workspaceConsoleHtml(base,{cloudflareEnabled=false,openaiEnabled
    .replaceAll('Free-only enrollment','Promotional credit pilot')
    .replaceAll('Free-plan enrollment; live billing and quota are unknown.','Promotional credit pilot. Balance is checked by the operator.');
  }
+ if(openaiCompanionEnabled){
+  replace('<button id="walkthrough-replay"', '<button type="button" hidden id="oa-menu">OpenAI settings</button><button id="walkthrough-replay"');
+  replace('<button id="request-new"', '<button type="button" id="oa-open">OpenAI settings</button><button id="request-new"');
+  replace('<section id="view-requests"',OPENAI_ADMIN+'<section id="view-requests"');
+  replace('</style>',ADMIN_CSS+'</style>');
+  replace('function clearPrivate(){','function clearPrivate(){\n resetOpenaiAdmin();');
+  replace("showGroq(data);$('walkthrough-replay')","showGroq(data);$('oa-menu').hidden=false;$('walkthrough-replay')");
+  // Browsers normalize newlines before checking the console's inline CSP hash.
+  replace('motion();void boot();','const resetOpenaiAdmin=('+openaiOwnerSettings.toString().replace(/\r\n?/g,'\n')+')();\nmotion();void boot();');
+ }
  return base;
+}
+
+const ADMIN_CSS=String.raw`
+#oa-panel{width:min(540px,94vw);padding:clamp(16px,4vw,28px);color:var(--text);background:var(--bg);max-height:92dvh;overflow:auto;line-height:1.45}
+#oa-panel h2,#oa-panel dl,#oa-panel p{margin:0}
+#oa-panel h2{font-size:21px}
+#oa-panel .oa-row{display:flex;gap:10px;align-items:center;justify-content:space-between}
+#oa-panel .oa-kicker{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:var(--accent);font-weight:650}
+#oa-panel .oa-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}
+#oa-panel dd{font-size:clamp(19px,5vw,26px);margin:0;line-height:1.3;font-variant-numeric:tabular-nums}
+#oa-panel dt,#oa-panel small,#oa-panel p{font-size:13px;color:var(--muted)}
+#oa-panel small{display:block;line-height:1.4}
+#oa-panel a{color:var(--accent)}
+#oa-panel progress{display:block;width:100%;height:10px;accent-color:var(--accent);margin:8px 0}
+#oa-panel .oa-section{margin-top:16px;border-top:1px solid var(--line);padding-top:16px}
+#oa-panel .oa-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+#oa-panel .oa-actions button,#oa-panel .oa-row button{font-size:13px;min-height:34px}
+#oa-panel input:not([type=checkbox]){margin:8px 0;padding:10px 12px;box-sizing:border-box;font-size:16px}
+#oa-panel label.oa-check{display:flex;align-items:baseline;gap:8px;font-size:14px}
+#oa-panel .oa-check input{width:auto;flex-shrink:0}
+#oa-panel #oa-note{color:var(--warn);margin-top:12px}
+#oa-panel #oa-note:empty{display:none}
+#oa-panel #oa-note[data-ok=true],#oa-panel #oa-state[data-ok=true]{color:var(--good)}
+#oa-panel #oa-state{color:var(--warn)}
+#oa-panel [hidden]{display:none!important}
+@media(max-width:380px){#oa-panel .oa-pair{grid-template-columns:1fr}#oa-panel .oa-row{flex-wrap:wrap}}
+`;
+const OPENAI_ADMIN=String.raw`<dialog id="oa-panel" class="feedback-dialog" aria-labelledby="oa-title">
+<div class="oa-row"><div><div class="oa-kicker">OpenAI · GPT-6 Luna</div><h2 id="oa-title">OpenAI settings</h2></div><button id="oa-close" type="button">Close</button></div>
+<div id="oa-data" hidden>
+<div class="oa-section oa-row"><strong id="oa-state"></strong><a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">OpenAI usage ↗</a></div>
+<dl class="oa-pair"><div><dt>Promotional credit</dt><dd id="oa-credit"></dd><small id="oa-checked"></small><small id="oa-expiry"></small></div>
+<div><dt>Project spend this month</dt><dd id="oa-spend"></dd><small id="oa-time"></small></div></dl>
+<div class="oa-section"><div class="oa-row"><strong>Relay spending limit</strong><strong id="oa-limit"></strong></div>
+<progress id="oa-meter" aria-label="Reserved share of the Relay limit"></progress>
+<div class="oa-row"><small id="oa-reserved"></small><small id="oa-left"></small></div>
+<p>Relay reserves up to $0.025 per request. OpenAI reports actual spending separately.</p>
+<div class="oa-actions"><button id="oa-edit" type="button">Change limit</button></div></div>
+<div class="oa-section oa-row"><div><strong>Project API key</strong><small id="oa-key-date"></small></div><button id="oa-rotate" type="button">Replace key</button></div>
+<form id="oa-change" class="oa-section" autocomplete="off" hidden>
+<div id="oa-budget-field"><label for="oa-budget">New Relay limit in USD</label>
+<input type="number" id="oa-budget" inputmode="decimal" min="0.03" max="5" step="0.01" required>
+<p id="oa-range"></p></div>
+<div id="oa-key-field"><label for="oa-key">New project key</label><input type="password" id="oa-key" placeholder="sk-proj-…" autocomplete="new-password" autocapitalize="off" spellcheck="false" maxlength="508" required>
+<p>Use a Picard Relay project key with model read and Responses write access. Relay checks model access before saving. Revoke the old key in OpenAI after verification.</p></div>
+<label class="oa-check"><input id="oa-confirm" type="checkbox" required><span id="oa-consent"></span></label>
+<div class="oa-actions"><button type="submit" id="oa-save" class="request-primary">Save</button><button type="button" id="oa-cancel">Cancel</button></div></form>
+</div>
+<p id="oa-note" role="status" aria-live="polite"></p>
+<div class="oa-actions"><button type="button" id="oa-refresh">Refresh status</button></div></dialog>`;
+
+function openaiOwnerSettings(){
+ const el=id=>document.getElementById('oa-'+id), panel=el('panel');
+ const money=n=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:3}).format(n/1000000);
+ const when=n=>new Date(n).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+ const errors={recent_owner_sign_in_required:'Sign out and sign back in before saving changes.',auth_failed:'Sign in again to view settings.',
+  changed:'Settings or reservations changed. Refresh before editing.',insufficient:'Choose a limit between the reserved amount and $5.',
+  busy:'Relay is processing work. Refresh after it finishes.',invalid_key:'Could not verify this project key. Check the project and model permissions.',
+  same_key:'That key is already installed.',unchanged:'That limit is already set.',stopped:'Wait for an idle Relay and a current credit check.',
+  rollback:'The change failed. Relay restored the previous settings.',request_invalid:'Check the new value and try again.'};
+ let current=null,generation=0,action=null,controller=null;
+ function note(message,ok=false){el('note').textContent=message;el('note').dataset.ok=String(ok);}
+ function cancel(){
+  el('confirm').checked=false;el('budget').value='';el('key').value='';el('change').hidden=true;action=null;
+  el('rotate').disabled=el('edit').disabled=!current?.editable;
+ }
+ function reset(){
+  generation++;controller?.abort();current=null;cancel();el('data').hidden=true;note('');
+  for(const id of ['state','limit','left','credit','spend','time','reserved','checked','expiry','key-date','range'])el(id).textContent='';
+  el('meter').removeAttribute('value');el('meter').removeAttribute('max');
+ }
+ function render(data){
+  current=data;
+  const left=Math.max(0,data.budgetMicros-data.reservedMicros);
+  const stale=Date.now()+30000>=Math.min(data.creditExpiresAt,data.verifiedAt+86400000);
+  const spendDate=new Date(data.spendAt);
+  const spend=data.spendMicros!==null&&spendDate.toISOString().slice(0,7)===new Date().toISOString().slice(0,7);
+  const set=(id,v)=>{el(id).textContent=v;};
+  set('credit',money(data.creditBalanceMicros));set('checked','Checked '+when(data.verifiedAt));
+  set('expiry','Expires '+new Date(data.creditExpiresAt).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'}));
+  set('spend',spend?money(data.spendMicros):'Unavailable');set('time',spend?'Checked '+when(data.spendAt):'See OpenAI usage');
+  set('state',stale?'Credit check expired':left<25000?'Limit reached':data.ready?'Ready for requests':'Requests paused');
+  el('state').dataset.ok=String(!stale&&data.ready);
+  set('limit',money(data.budgetMicros));set('reserved',money(data.reservedMicros)+' reserved');set('left',money(left)+' remaining');
+  el('meter').max=data.budgetMicros;el('meter').value=data.reservedMicros;
+  set('key-date','Installed '+when(data.keyUpdatedAt));
+  cancel();el('data').hidden=false;
+  if(!data.editable)note(errors.stopped);
+ }
+ async function load(body){
+  reset();const attempt=generation;
+  el('refresh').disabled=true;
+  note(body?'Applying changes. This may take a moment.':'Checking Relay…');
+  const abort=controller=new AbortController(),timer=setTimeout(()=>abort.abort(),body?85000:15000);
+  try{
+   const response=await fetch('/workspace/openai-admin',{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',redirect:'error',
+    signal:abort.signal,...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
+   const result=await response.json();
+   if(attempt!==generation||!authenticated)return;
+   if(!response.ok||result.error||result.v!==1)throw Error(result.error||'unknown');
+   note(body?(body.action==='key'?'Project key replaced.':'Relay limit saved.'):'',true);
+   render(result);
+  }catch(error){
+   if(attempt===generation)note(Object.hasOwn(errors,error.message)?errors[error.message]:body?
+    'Save status unknown. Refresh and check the current settings before trying again.':'Settings unavailable. Check your sign-in or try again shortly.');
+  }finally{clearTimeout(timer);if(attempt===generation)el('refresh').disabled=false;}
+ }
+ function edit(kind){
+  if(!current?.editable)return;
+  cancel();note('');action=kind;
+  const key=kind==='key',min=Math.max(3,Math.ceil(current.reservedMicros/10000))/100;
+  el('key-field').hidden=el('key').disabled=!key;el('budget-field').hidden=el('budget').disabled=key;
+  el('budget').min=String(min);el('budget').value=(current.budgetMicros/1000000).toFixed(2);
+  el('range').textContent='Choose '+money(min*1000000)+' to $5.00. The OpenAI project limit stays at $5.';
+  el('consent').textContent=key?'Replace the key and restart the OpenAI service.':'Apply this limit and restart the OpenAI service.';
+  el('save').textContent=key?'Replace key':'Save limit';
+  el('edit').disabled=el('rotate').disabled=true;el('change').hidden=false;
+  el(key?'key':'budget').focus();
+ }
+ el('change').addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!current?.editable||!action||!el('confirm').checked)return;
+  const body={action,revision:current.revision,confirm:true};
+  if(action==='key')body.key=el('key').value.trim();
+  else body.budgetMicros=Math.round(Number(el('budget').value)*100)*10000;
+  void load(body);
+ });
+ for(const id of ['open','menu'])el(id).addEventListener('click',()=>{
+  if(!authenticated)return;
+  $('console-tools').open=false;panel.showModal();void load();
+ });
+ el('close').addEventListener('click',()=>panel.close());
+ panel.addEventListener('close',reset);
+ el('refresh').addEventListener('click',()=>void load());
+ el('edit').addEventListener('click',()=>edit('limit'));
+ el('rotate').addEventListener('click',()=>edit('key'));
+ el('cancel').addEventListener('click',()=>{const button=el(action==='key'?'rotate':'edit');cancel();button.focus();});
+ return ()=>{if(panel.open)panel.close();reset();el('menu').hidden=true;};
 }
 
 const WORK_RANKS=[['Commander',5],['Captain',25],['Admiral',100]];
